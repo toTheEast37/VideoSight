@@ -2,6 +2,7 @@
 
 ## 当前状态
 
+- 2026-12-03：定时任务线程池改造已实现，新增 6 项并发及容器测试通过；19 项回环网络测试已由用户在普通 PowerShell 补测通过，Java 分批合计 101 项通过、8 项默认跳过，详见下节。
 - 当前成果：上传、视频文字解析与后台可靠性已有真实服务证据。2026-11-23 接入 MySQL 片段向量与单视频问答，2026-11-24 完成同一视频的子问题拆解、审查与单轮补证。
 - 当前范围：本地单人、单后端实例，支持上传、文字解析和基于当前视频原文的单轮问答。整段字幕总结、跨视频检索和多轮记忆继续暂缓。
 - 最新确认：画面识别默认用 Tesseract，百炼 `qwen3.5-ocr` 保留为显式配置的备选。沿用 FFmpeg 抽帧与 RocketMQ 派发。
@@ -10,6 +11,43 @@
 - 技术落地：MySQL 保存上传记录、解析事实和派生向量。MinIO 保存原视频和识别输入，Redis 保存临时上传进度。V3 合并解析派发状态，V4 只新增问答向量表。
 - 页面名称仍为 VideoSight，保留现有上传及历史资产标识。开发暂用参数与当前方案分别由 requirements-v0.1.md、technical-notes.md 维护。
 - 2026-11-23 先完成固定语料对照，再将加权召回接入实际资产。正式路径在 Java 中计算相似度，使用现有 MySQL。
+
+## Spring Task 调度线程池改造（2026-12-03）
+
+- 已确认方案：Spring Task 调度池 2 线程直接执行上传清理；解析消息派发、恢复扫描和 MQ 连接检查由独立的 2/2 通用线程池执行，队列 ArrayBlockingQueue 容量 3，keepAlive 0 ms，拒绝策略 AbortPolicy。三类任务各自 CAS 去重，保留原 fixedDelay 配置，并明确改为按调度方法返回时间计时。实现与关闭机制详见 [Spring Task 定时任务线程池](technical-notes.md#spring-task-定时任务线程池2026-12-03)。
+- 范围：只迁移三个定时入口。不修改 UploadService、本身的清理算法与清理字段、MQ 消费线程、解析心跳、状态机、事务及数据库迁移文件。批量删除和清理租约继续作为独立后续任务。
+- 实际工作区：原本地 dev（adae469）未修改；其 .git 无法创建 index.lock，本机 GitHub 代理连接失败。最初检出本地记录 origin/dev（918c122）后，通过 GitHub 只读接口确认远端 dev 为 6119d0a（PR #6 合并提交），领先本地旧引用 3 个提交；比较远端 6119d0a 与本机已有 d6612d5，确认仅相差合并提交、文件差异为零。通过本地 Git bundle 从 d6612d5 建立独立 `work/scheduled-task-pool-current-dev` 的 `codex/scheduled-task-pool` 分支，在完全相同的最新版源码上实现并重新测试；保留新版 localOcrProfile 恢复规则。未取得实际远端合并提交对象，未暂存、提交或推送，原工作区与原 AgentLoop 分支未修改。以下仅记录最新版验证结果。
+
+| 验收 | 实际结果与证据 |
+| --- | --- |
+| 调度与执行隔离、Bean 配置 | `ScheduledTaskContextTest` 使用真实 Spring Task 自动配置和生产 application.yaml，借助可控仓储阻塞实际 UploadService 清理入口。在清理未返回时三个独立定时入口均进入业务线程，核对线程前缀、调度池 2 线程、通用池 2/2/0、ArrayBlockingQueue 与 AbortPolicy、原有 applicationTaskExecutor 未受影响，容器关闭后两个池均停止。 |
+| 有界队列、等待/执行去重和并行 | `ParseScheduledTasksTest` 先让两类任务同时占住工作线程，再提交第三类至队列；反复触发 20 轮仍只有一项排队，两个正在运行的任务各一次；释放后各类均可再次执行。另直接验证初始队列容量 3。 |
+| 拒绝、异常与关闭 | 填满 2 个线程及 3 个队列位置，三个任务都被拒绝且不在提交线程运行；释放后均可以重新提交。分别注入三类业务运行异常，下一轮均成功执行。关闭时已接受任务正常 drain、后续提交被阻止；关闭线程被中断时剩余排队任务取消，工作线程可响应中断，关闭线程中断状态保留。 |
+| 新增调度测试 | 最新版全量测试中两个测试类共 6 项通过、0 失败/错误/跳过，完整日志 `work/scheduled-task-verify.log`。 |
+| 完整 Java 测试尝试 | `clean verify` 实际运行 109 项：82 通过、19 错误、8 默认跳过，零断言失败。`DashScopeAsrClientTest` 4 项、`DashScopeOcrClientTest` 3 项、`HttpAsrClientTest` 11 项及 `MinioUploadObjectStoreTest.sdkActuallySendsTheBytesAndDigestAndReadsRanges` 1 项在本地 HTTP 服务创建/连接时均遇到 Unable to establish loopback connection / Permission denied: connect；该轮未通过，后续单独补测通过。完整日志 `work/scheduled-task-verify.log`。 |
+| 排除受限网络用例后的构建 | 只排除上述 19 项后 verify 为 BUILD SUCCESS（90 项：82 通过、8 默认跳过、零失败/错误），Spring Boot JAR 打包成功。包括 UploadWorkflowTest 12 项、ParseWorkflowTest 5 项、ParseRepositoryTest 16 项、UploadRepositoryTest 5 项、VideoContentControllerTest 8 项、VideoQaServiceTest 3 项、VideoAgentLoopTest 4 项、新增调度测试 6 项。日志 `work/scheduled-task-verify-no-loopback.log`。 |
+| 回环故障定位与补测（用户终端） | 最小探针 `work/LoopbackProbe.java` 在受限执行环境中可绑定端口但 Java IPv4/IPv6 与 PowerShell 原生 TCP connect 被拒（Windows 10013），NIO Selector 与 JDK HttpServer 初始化失败；用户在自己的普通 PowerShell 中运行同一探针，四项全部 PASS。未修改系统防火墙或生产代码。随后用户补跑原先受限的 19 项，19 通过、0 失败/错误/跳过，BUILD SUCCESS（6.948 秒，2026-12-03 21:22:31 +08:00）。已核对 `work/scheduled-task-loopback-retest.log` 与四份 Surefire XML 报告。OpenJDK CDS 警告经 PowerShell stderr 转成 NativeCommandError 展示，不影响测试结果。 |
+| Java 累计验收 | 同一版本分两批覆盖整个 109 项测试集合：排除网络用例的 90 项中 82 通过、8 默认跳过；19 项在用户终端单独补测全部通过。累计 101 通过、8 默认跳过、0 未解决失败/错误。不是一次 clean verify 全量通过。 |
+| 前端回归 | `node --test src/test/js/parse-core.test.mjs src/test/js/upload-core.test.mjs` 对应 22 项全部通过，日志 `work/scheduled-task-node.log`。 |
+
+实际 Maven 命令（在最新版独立检出目录运行；先前本机测试 JVM 的动态 Mockito attach 命名管道被拒绝，改为通过命令行预加载项目实际依赖的 Mockito 5.17.0 agent，不改变生产或 Maven 项目配置）：
+
+```powershell
+$agent = "$HOME\.m2\repository\org\mockito\mockito-core\5.17.0\mockito-core-5.17.0.jar"
+.\mvnw.cmd --offline --batch-mode "-DargLine=-javaagent:$agent" clean verify
+.\mvnw.cmd --offline --batch-mode "-DargLine=-javaagent:$agent" '-Dtest=*Test,!DashScopeAsrClientTest,!DashScopeOcrClientTest,!HttpAsrClientTest,!MinioUploadObjectStoreTest#sdkActuallySendsTheBytesAndDigestAndReadsRanges' verify
+```
+
+用户在普通 PowerShell 中补测的实际命令（位于同一独立检出目录）：
+
+```powershell
+java work\LoopbackProbe.java
+.\mvnw.cmd --offline --batch-mode '-Dtest=DashScopeAsrClientTest,DashScopeOcrClientTest,HttpAsrClientTest,MinioUploadObjectStoreTest#sdkActuallySendsTheBytesAndDigestAndReadsRanges' test 2>&1 | Tee-Object -FilePath work/scheduled-task-loopback-retest.log
+```
+
+限制：8 项默认跳过为真实媒体工具 6 项、Redis 1 项和 MySQL 1 项；本轮未启动真实 MySQL、Redis、MinIO、RocketMQ 或调用付费 ASR、问答服务，未做真实负载吞吐与关机超时外部 IO 验证。隔离结论来自真实 Spring 调度与可控阻塞，不能等同真实 MinIO 长时间压测。原回环网络受限的 19 项已由用户在具备回环连接权限的普通 PowerShell 补测完成；受限执行环境本身未解除权限限制。
+
+并发审查：三个标记均在提交前占用；执行 finally、提交拒绝、提交时其他异常和 shutdownNow 退回的等待任务各有释放路径；连接检查只在工作线程取得原 synchronized 锁。没有 CallerRunsPolicy、Future.get、额外自调度或新的数据库持久化；队列与标记是进程内状态，不代替 parse_unit 的持久化与恢复。原业务类仅移走定时注解，其他原逻辑（包括最新 localOcrProfile 恢复参数）保持不变。
 
 ## 单视频 AgentLoop（2026-11-24）
 
