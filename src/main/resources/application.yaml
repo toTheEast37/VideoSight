@@ -1,6 +1,11 @@
 spring:
   application:
     name: vibeteaching
+  task:
+    scheduling:
+      pool:
+        size: 2
+      thread-name-prefix: videosight-scheduler-
   servlet:
     multipart:
       enabled: false
