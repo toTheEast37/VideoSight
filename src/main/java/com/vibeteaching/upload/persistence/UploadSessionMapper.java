@@ -16,6 +16,8 @@ public interface UploadSessionMapper {
     int updateStatus(@Param("uploadId") String uploadId, @Param("status") UploadStatus status,
                      @Param("expiresAt") Instant expiresAt, @Param("now") Instant now);
     void markCleanupPending(@Param("uploadId") String uploadId);
+    void extendExpiry(@Param("uploadId") String uploadId, @Param("expiresAt") Instant expiresAt,
+                      @Param("now") Instant now);
     void markCleaned(@Param("uploadId") String uploadId);
     List<UploadSession> findExpired(@Param("now") Instant now, @Param("limit") int limit);
     List<UploadSession> findCleanupPending(@Param("limit") int limit);

@@ -67,6 +67,10 @@ public class UploadRepository {
         }
     }
 
+    public void extendExpiry(String uploadId, Instant expiresAt) {
+        sessions.extendExpiry(uploadId, expiresAt, Instant.now());
+    }
+
     public VideoAsset complete(UploadSession session, String bucket, String objectKey, String sha256) {
         try {
             return Objects.requireNonNull(transaction.execute(status -> {
