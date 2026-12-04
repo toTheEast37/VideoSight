@@ -13,6 +13,6 @@ final class MediaTestProperties {
                 5, 360, 60, temp, "ffmpeg", "ffprobe", ParseProperties.OcrProvider.TESSERACT, "tesseract",
                 "", "", "qwen3.5-ocr", Duration.ofSeconds(5), url, model,
                 "local-test-key", timeout, Duration.ofSeconds(5), Duration.ofMinutes(5),
-                Duration.ofMinutes(10), 3, Duration.ofSeconds(10), "", "parse-test", "producer", "consumer");
+                Duration.ofMinutes(10), 3, Duration.ofSeconds(10), "", "parse-test", "producer", "consumer", 4);
     }
 }

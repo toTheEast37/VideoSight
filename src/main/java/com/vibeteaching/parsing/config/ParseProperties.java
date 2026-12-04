@@ -37,8 +37,12 @@ public record ParseProperties(
         @DefaultValue("") String nameserver,
         @DefaultValue("videosight-parse") String topic,
         @DefaultValue("videosight-parse-producer") String producerGroup,
-        @DefaultValue("videosight-parse-worker") String consumerGroup) {
+        @DefaultValue("videosight-parse-worker") String consumerGroup,
+        @DefaultValue("4") int consumeThreadCount) {
     public ParseProperties {
+        if (consumeThreadCount < 1 || consumeThreadCount > 64) {
+            throw new IllegalArgumentException("app.parse.consume-thread-count 必须在 1 到 64 之间");
+        }
         if (profileVersion == null || !profileVersion.matches("[a-zA-Z0-9._-]{1,32}")
                 || !positive(maxDuration) || maxDuration.compareTo(Duration.ofHours(2)) > 0
                 || maxInputBytes < 1 || maxInputBytes > 2147483648L

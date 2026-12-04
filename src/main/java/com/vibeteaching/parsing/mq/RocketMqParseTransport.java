@@ -53,8 +53,9 @@ public class RocketMqParseTransport implements ParseMessagePublisher {
         DefaultMQPushConsumer candidate = new DefaultMQPushConsumer(properties.consumerGroup());
         candidate.setNamesrvAddr(properties.nameserver());
         candidate.setInstanceName(instance);
-        candidate.setConsumeThreadMin(1);
-        candidate.setConsumeThreadMax(1);
+        int threads = properties.consumeThreadCount();
+        candidate.setConsumeThreadMin(threads);
+        candidate.setConsumeThreadMax(threads);
         candidate.setConsumeMessageBatchMaxSize(1);
         candidate.setConsumeFromWhere(ConsumeFromWhere.CONSUME_FROM_FIRST_OFFSET);
         candidate.setConsumeTimeout(Math.max(10, properties.processTimeout().toMinutes() + 2));

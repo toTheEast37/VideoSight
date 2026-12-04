@@ -36,6 +36,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import org.flywaydb.core.Flyway;
@@ -111,6 +114,62 @@ class ParseWorkflowTest {
         assertThat(service.byId(taskId).status()).isEqualTo(TaskStatus.SUCCEEDED);
         assertThat(service.byId(taskId).units()).filteredOn(unit -> unit.kind() != Kind.PREPARE)
                 .extracting(ParseService.UnitView::text).containsExactlyInAnyOrder("课程语音", "课件文字");
+    }
+
+    @Test
+    void differentUnitsRunConcurrentlyAndDuplicateDeliveryDoesNotRepeatRecognition() throws Exception {
+        CountDownLatch entered = new CountDownLatch(2);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger asrCalls = new AtomicInteger();
+        AtomicInteger ocrCalls = new AtomicInteger();
+        ParseWorker worker = worker(repository, path -> {
+            asrCalls.incrementAndGet();
+            awaitRecognitionRelease(entered, release);
+            return "并发语音";
+        }, path -> {
+            ocrCalls.incrementAndGet();
+            awaitRecognitionRelease(entered, release);
+            return "并发画面";
+        });
+        String taskId = service.submit(assetId, UUID.randomUUID().toString()).taskId();
+        worker.consume(pending(Kind.PREPARE));
+        WorkMessage asr = pending(Kind.ASR);
+        WorkMessage ocr = pending(Kind.OCR);
+        var executor = Executors.newFixedThreadPool(3);
+        try {
+            var first = executor.submit(() -> worker.consume(asr));
+            var second = executor.submit(() -> worker.consume(ocr));
+            // 两个外部调用必须同时进入，证明主任务行锁未覆盖耗时识别过程。
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(service.byId(taskId).units()).filteredOn(unit -> unit.kind() != Kind.PREPARE)
+                    .allMatch(unit -> unit.status() == UnitStatus.RUNNING);
+            // 第一条 ASR 尚未结束，重复消息不能取得执行权或再次调用模型。
+            executor.submit(() -> worker.consume(asr)).get(5, TimeUnit.SECONDS);
+            assertThat(asrCalls.get()).isEqualTo(1);
+            assertThat(ocrCalls.get()).isEqualTo(1);
+            release.countDown();
+            first.get(5, TimeUnit.SECONDS);
+            second.get(5, TimeUnit.SECONDS);
+
+            ParseService restarted = new ParseService(repository(), uploads, properties, clock);
+            assertThat(restarted.byId(taskId).status()).isEqualTo(TaskStatus.SUCCEEDED);
+            assertThat(restarted.byId(taskId).units()).filteredOn(unit -> unit.kind() != Kind.PREPARE)
+                    .extracting(ParseService.UnitView::text).containsExactlyInAnyOrder("并发语音", "并发画面");
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private static void awaitRecognitionRelease(CountDownLatch entered, CountDownLatch release) {
+        entered.countDown();
+        try {
+            if (!release.await(15, TimeUnit.SECONDS)) throw new AssertionError("并发识别测试未释放");
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("并发识别测试被中断", failure);
+        }
     }
 
     @Test
