@@ -7,7 +7,6 @@ import java.time.Clock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 @Component
@@ -29,7 +28,6 @@ public class ParseDispatchScheduler {
         this.localOcrProfile = service.localOcrProfile();
     }
 
-    @Scheduled(fixedDelayString = "${app.parse.dispatch-delay-ms:2000}")
     public void dispatch() {
         try {
             for (var pending : repository.pendingDispatches(clock.instant(), 20)) {
@@ -46,7 +44,6 @@ public class ParseDispatchScheduler {
         } catch (RuntimeException failure) { log.warn("解析消息派发暂不可用，将在后续轮次重试"); }
     }
 
-    @Scheduled(fixedDelayString = "${app.parse.recovery-delay-ms:15000}")
     public void recover() {
         try { repository.recover(clock.instant(), properties.requeueAfter(), localOcrProfile); }
         catch (RuntimeException failure) { log.warn("解析任务恢复检查暂不可用，将在后续轮次重试"); }

@@ -16,7 +16,6 @@ import org.apache.rocketmq.common.message.Message;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 @Component
@@ -49,14 +48,14 @@ public class RocketMqParseTransport implements ParseMessagePublisher {
         }
     }
 
-    @Scheduled(initialDelayString = "${app.parse.mq-initial-delay-ms:3000}", fixedDelayString = "${app.parse.mq-check-delay-ms:15000}")
     public synchronized void connectConsumer() {
         if (consumer != null || closed || properties.nameserver().isBlank()) return;
         DefaultMQPushConsumer candidate = new DefaultMQPushConsumer(properties.consumerGroup());
         candidate.setNamesrvAddr(properties.nameserver());
         candidate.setInstanceName(instance);
-        candidate.setConsumeThreadMin(1);
-        candidate.setConsumeThreadMax(1);
+        int threads = properties.consumeThreadCount();
+        candidate.setConsumeThreadMin(threads);
+        candidate.setConsumeThreadMax(threads);
         candidate.setConsumeMessageBatchMaxSize(1);
         candidate.setConsumeFromWhere(ConsumeFromWhere.CONSUME_FROM_FIRST_OFFSET);
         candidate.setConsumeTimeout(Math.max(10, properties.processTimeout().toMinutes() + 2));

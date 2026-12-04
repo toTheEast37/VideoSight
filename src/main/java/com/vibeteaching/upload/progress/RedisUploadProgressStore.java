@@ -30,19 +30,28 @@ public class RedisUploadProgressStore implements UploadProgressStore {
                 redis.call('HSET', KEYS[1], 'chunkSize', ARGV[4])
                 redis.call('HSET', KEYS[1], 'fingerprint', ARGV[5])
                 redis.call('HSET', KEYS[1], 'receivedCount', '0')
+                redis.call('HSET', KEYS[1], 'expiresAt', ARGV[6])
                 redis.call('PEXPIREAT', KEYS[1], deadline)
                 return {'OK'}
             end
             local metadata = redis.call('HMGET', KEYS[1], 'totalChunks', 'fileSize',
-                'chunkSize', 'fingerprint', 'receivedCount')
+                'chunkSize', 'fingerprint', 'receivedCount', 'expiresAt')
             if metadata[1] ~= ARGV[2] or metadata[2] ~= ARGV[3]
                 or metadata[3] ~= ARGV[4] or metadata[4] ~= ARGV[5] then
                 return {'CORRUPT'}
             end
             local count = tonumber(metadata[5])
+            -- 旧会话无 expiresAt 字段，首次续期使用调用方从 MySQL 读回的截止时间。
+            local fieldCount = 5
+            if metadata[6] then
+                local storedDeadline = tonumber(metadata[6])
+                if not storedDeadline then return {'CORRUPT'} end
+                deadline = math.max(deadline, storedDeadline)
+                fieldCount = 6
+            end
             local cardinality = redis.call('SCARD', KEYS[2])
             if not count or count < 0 or count > total or count ~= cardinality
-                or redis.call('HLEN', KEYS[1]) ~= 5 + count then return {'CORRUPT'} end
+                or redis.call('HLEN', KEYS[1]) ~= fieldCount + count then return {'CORRUPT'} end
             local members = redis.call('SMEMBERS', KEYS[2])
             local result = {'OK'}
             for _, member in ipairs(members) do
@@ -67,6 +76,7 @@ public class RedisUploadProgressStore implements UploadProgressStore {
                 end
             end
             if operation ~= 'snapshot' then
+                redis.call('HSET', KEYS[1], 'expiresAt', deadline)
                 redis.call('PEXPIREAT', KEYS[1], deadline)
                 if redis.call('EXISTS', KEYS[2]) == 1 then
                     redis.call('PEXPIREAT', KEYS[2], deadline)

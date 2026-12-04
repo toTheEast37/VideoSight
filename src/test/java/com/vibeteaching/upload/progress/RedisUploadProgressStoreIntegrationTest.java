@@ -53,7 +53,11 @@ class RedisUploadProgressStoreIntegrationTest {
             assertThat(redis.hasKey(keys.get(0))).as("初始化应创建元数据").isTrue();
             assertThat(redis.hasKey(keys.get(1))).as("零成功片时不要求空 Set 实际存在").isFalse();
 
+            redis.opsForHash().delete(keys.get(0), "expiresAt");
+            assertThat(progress.snapshot(initial)).as("升级前的五字段会话也能续传").isEmpty();
             progress.recordPart(initial, 0, "1".repeat(64));
+            assertThat(redis.opsForHash().get(keys.get(0), "expiresAt"))
+                    .isEqualTo(Long.toString(initial.expiresAt().toEpochMilli()));
             assertThat(progress.snapshot(initial)).as("记录真实 Lua 的序号和摘要")
                     .isEqualTo(Map.of(0, "1".repeat(64)));
             progress.recordPart(initial, 0, "1".repeat(64));
@@ -68,7 +72,10 @@ class RedisUploadProgressStoreIntegrationTest {
             UploadSession renewed = session(uploadId, Instant.now().plusSeconds(300));
             progress.renew(renewed);
             assertSameDeadline(redis, keys, 270000);
-            progress.recordPart(renewed, 2, "3".repeat(64));
+            progress.recordPart(initial, 2, "3".repeat(64));
+            assertSameDeadline(redis, keys, 270000);
+            assertThat(redis.opsForHash().get(keys.get(0), "expiresAt"))
+                    .as("迟到分片仍登记成功，保留较晚截止时间").isEqualTo(Long.toString(renewed.expiresAt().toEpochMilli()));
             assertThat(progress.snapshot(renewed)).as("返回真实成功序号，不能误认中间缺片已上传")
                     .isEqualTo(Map.of(0, "1".repeat(64), 2, "3".repeat(64)));
 
@@ -89,7 +96,8 @@ class RedisUploadProgressStoreIntegrationTest {
             assertThat(redis.hasKey(keys.get(0))).as("孤立 Set 不能被初始化为新的零进度").isFalse();
         } catch (Exception failure) {
             // 底层连接错误可能包含私密地址；保留固定失败描述，不附带原异常或配置值。
-            throw new AssertionError("真实 Redis 验证失败，请检查本机服务和被忽略的开发配置；私密连接详情已隐藏。");
+            throw new AssertionError("真实 Redis 验证失败（" + failure.getClass().getSimpleName()
+                    + "），私密连接详情已隐藏。");
         } finally {
             try {
                 if (redis != null && ownNamespaceVerified) {

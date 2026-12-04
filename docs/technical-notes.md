@@ -1,6 +1,6 @@
 # 视频上传与文字解析技术记录
 
-更新日期：2026-11-19。产品要求以 requirements-v0.1.md 为准；以下区分当前代码、暂用参数和实际验证，不将短视频完整链路或独立工具检查推断为全部视频解析验收通过。
+更新日期：2026-12-04。产品要求以 requirements-v0.1.md 为准；以下区分当前代码、暂用参数和实际验证，不将短视频完整链路或独立工具检查推断为全部视频解析验收通过。
 
 ## 当前选择与边界
 
@@ -11,6 +11,28 @@
 - 页面及文档的项目显示名为 VideoSight；已有包名、构建产物、数据库、存储桶和浏览器存储键保留现有技术标识，继续复用已保存资产和续传定位。
 - 默认 `app.upload.enabled=false`、`app.parse.enabled=false`。上传启用后才创建数据源、Flyway、Redis 和对象存储组件；两个开关均启用后才派发解析消息并连接消费者。基础页面启动不要求提供密钥，连接信息仅在被忽略的 `config/application-dev.yaml`。
 - 单后端实例、本地单人使用；本轮增加 RocketMQ Java 客户端 5.3.4。上传仍以固定条带锁协调同会话关键操作；解析以数据库短事务领取阶段，不引入 Redisson、用户表或内容秒传，不承诺跨实例协调。
+
+## Spring Task 定时任务线程池（2026-12-03）
+
+本轮只调整定时任务调度与执行的线程边界；上传清理算法、数据库、MQ 消费线程、解析心跳及状态机/事务保持不变。
+
+| 任务 | 调度配置（默认值） | 实际业务执行线程 |
+| --- | --- | --- |
+| MinIO 上传过期及已完成会话补偿清理 | `app.upload.cleanup-delay-ms`：600000 ms | `videosight-scheduler-*`，同步执行 |
+| 解析消息派发 | `app.parse.dispatch-delay-ms`：2000 ms | `videosight-task-*` |
+| 解析恢复扫描 | `app.parse.recovery-delay-ms`：15000 ms | `videosight-task-*` |
+| MQ 消费者连接检查 | `app.parse.mq-check-delay-ms`：15000 ms；`app.parse.mq-initial-delay-ms`：3000 ms | `videosight-task-*` |
+
+- Spring Boot 自动创建 `ThreadPoolTaskScheduler`（Bean 名 `taskScheduler`），通过 `spring.task.scheduling.pool.size=2` 和 `thread-name-prefix` 设置两个调度线程。清理占用其中一个时，另一个仍可提交其他三个任务；线程没有固定角色。
+- `ScheduledTaskConfiguration` 在上传与解析均启用时注册专用的 `scheduledBusinessExecutor`：通过 JDK `ThreadPoolExecutor` 构造函数创建，core/max=2/2，keepAlive=0 ms，`ArrayBlockingQueue` 容量 3，自定义线程名称 `videosight-task-N`，拒绝使用 `AbortPolicy`。该有界队列存放扫描/检查的 Runnable，不是 RocketMQ 消息或解析单元本身。
+- `ParseScheduledTasks` 集中保留原有的三个 `@Scheduled(fixedDelayString = ...)`（含连接检查首次延迟），将原 `ParseDispatchScheduler.dispatch/recover` 与 `RocketMqParseTransport.connectConsumer` 作为同步业务方法交给工作线程。`connectConsumer` 与 `send` 仍共用原有 synchronized 锁，但调度入口不获取该锁，不阻塞调度线程。
+- 三个定时入口各自持有独立的 `AtomicBoolean`。调度线程使用 CAS 在 execute 前将 false 改为 true；已为 true 则跳过此次触发。true 表示正在提交、排队或执行，不仅仅是已开始执行。工作线程在 finally 释放；提交拒绝也释放并记录任务类型，后续定时触发重试。未预期的运行异常记录任务类型和异常类，不输出外部服务原始敏感响应。现有业务异常处理及日志保持原样。
+- 用户最终确认：异步三个任务的 fixedDelay 从调度方法返回时开始计时；例如派发耗时 5 秒、间隔 2 秒，期间 2 秒和 4 秒的触发可跳过，约第 6 秒的触发才可能提交下一轮（调度实际时间受线程及系统负载影响）。不额外自调度、不等待 Future，也不保证业务结束后必定再等完整间隔。MinIO 清理自身仍按同步执行完成计时。
+- 正常情况下三个类型最多共三个在途实例，两个工作线程执行时最多一个排队。因此队列容量 3 是暂用上界，不等于通常会积压三项；拒绝由压力测试主动填满队列验证。不同任务类型可并行，但派发与连接检查可能因既有 MQ 对象锁串行，占用工作线程；共享线程池全部忙时，其他业务需要等待，不承诺每次触发都立即执行。
+- Spring Boot 3.5.16 的任务执行自动配置检查 `@ConditionalOnMissingBean(Executor.class)`。专用线程池使用 `@Bean(defaultCandidate = false, destroyMethod = "shutdown")`，并以 `@Qualifier("scheduledBusinessExecutor")` 注入，不阻止原 `applicationTaskExecutor` 自动配置；VideoContentController 的 StreamingResponseBody 异步执行器不会被本轮替换。
+- 关闭时 Spring 停止定时调度，`ParseScheduledTasks` 的 PreDestroy 关闭接单并调用 shutdown，最多等待 10 秒让已接收任务结束；超时或关闭线程被中断时 shutdownNow 请求中断工作线程，单独释放尚未执行任务的各自标记，并在中断路径保留关闭线程的中断状态。组件依赖业务 Bean，正常销毁在其依赖销毁之前发生。中断不保证所有外部 IO 立即结束；不把关闭成功等同于外部业务成功。内存扫描任务丢失时，下次启动仍依靠既有 MySQL 持久状态及恢复扫描处理业务。
+
+最新版恢复扫描继续传入 localOcrProfile，保留不同 OCR 配置的恢复规则。当前仍是单后端实例范围。CAS 只保证单 JVM 内同类型定时扫描不重叠，不取代数据库的代数、租约和条件更新，也不修改上传清理的并发控制。测试范围与限制见 tasks.md。
 
 ## MyBatis-Plus 持久层
 
@@ -36,6 +58,12 @@
 
 upload_session 保存文件信息、分片方案、指纹、状态、到期时间和待清理标记。video_asset 保存最终视频摘要与对象位置，upload_id 唯一且关联上传表。不同请求再次上传同样内容不会自动复用资产，摘要没有唯一约束。
 
+## 单实例分片并发
+
+按上传编号映射到 3 个固定槽位。初始化、合并持有会话写锁，清理尝试取得写锁，遇忙留待下轮。上传持有会话读锁，读请求体、校验 SHA-256 后，按上传编号散列值加分片序号映射到 3 个分片互斥锁之一。锁内重新核对 Redis 记录及 MinIO 对象，再写入或复用分片。连续三个序号落到不同分片槽；间隔 3 的序号会争同一把锁。
+
+成功写入或复用对象后，MySQL 仅在新截止时间更晚时更新会话。Redis 的 Lua 在登记分片时取已记录期限与传入期限的较大值，给两个进度键设置同一到期时间。旧会话首次续期时补上元数据字段 `expiresAt`。状态查询持会话读锁，返回查询时 Redis 已确认的分片。MinIO 写入成功、Redis 确认失败时请求返回失败，重传可复用一致的对象。合并取得写锁后仍需核对是否缺片，过期清理取得写锁后仍需重读截止时间。
+
 ## 文件身份与分片校验
 
 当前指纹算法为 SHA256_CHUNK_LIST_V1：按会话 chunkSize 分片，逐片计算 SHA-256，按顺序拼接各片的小写十六进制摘要，再对该字符串的 UTF-8 字节计算 SHA-256。它用于绑定原文件与分片方案，不是整文件 SHA-256。
@@ -49,7 +77,7 @@ upload_session 保存文件信息、分片方案、指纹、状态、到期时�
 ## Redis 两键结构与 TTL
 
 ```text
-upload:{U}:meta   Hash：totalChunks、fileSize、chunkSize、fingerprint、receivedCount、part:序号的摘要
+upload:{U}:meta   Hash：totalChunks、fileSize、chunkSize、fingerprint、receivedCount、expiresAt（毫秒时间戳）、part:序号的摘要
 upload:{U}:parts  Set：已成功存储的分片序号
 ```
 
@@ -117,11 +145,17 @@ MySQL 是最终完成状态的依据。Redis 过期不删除视频资产，也�
   → 页面轮询读取 MySQL 中的任务与文字
 ```
 
-`PREPARE` 从 MinIO 有界下载原视频并核对大小与摘要，用 FFprobe 检查视频轨道和时长；FFmpeg 提取 16 kHz 单声道 PCM WAV 并分成约 60 秒片段，同时每 5 秒抽样一帧，最多 360 帧。图片不放大原画面，最长宽高限制在 2560×1440 范围内。当前原视频解析上限为 256 MiB、30 分钟，消费线程为 1；这些是开发值，不代表上限性能结论。
+`PREPARE` 从 MinIO 有界下载原视频并核对大小与摘要，用 FFprobe 检查视频轨道和时长；FFmpeg 提取 16 kHz 单声道 PCM WAV 并分成约 60 秒片段，同时每 5 秒抽样一帧，最多 360 帧。图片不放大原画面，最长宽高限制在 2560×1440 范围内。当前原视频解析上限为 256 MiB、30 分钟，默认同时使用 4 个 RocketMQ 消费线程；这些是开发值，不代表上限性能结论。
 
 时长和预计抽帧数超限时，在识别前明确拒绝，不截掉后半段后报告成功。固定抽帧使用 `fps` 的 `round=up:eof_action=pass`，取采样网格时刻或此前最近的源帧，并保留末尾不足一个间隔的采样点；实际数量与预计不符时明确失败。音频通过重采样保留中间静音和初始音轨延迟，按 FFmpeg 分片 CSV 保存全局起止时间，片尾不超过视频时长。整体 `format.start_time` 超过 ±1 ms 时返回 `MEDIA_TIMELINE_UNSUPPORTED`；缺少整体起点时暂按 0，时长未知仍拒绝。整体非零起点与视频从 0 开始、仅音轨延迟是不同情况，后者已验证可保留前导静音。
 
 预处理产出的 WAV 和 JPEG 先保存到 MinIO `parsing/{taskId}/{attemptToken}/...`，再用一个数据库事务保存其输入定位、时间范围、带待派发状态的处理单元，最后完成 PREPARE。输入保存成功但数据库事务失败时，不会启动对应识别；重试预处理可能生成另一组输入，已有孤立对象的自动回收尚未实现。
+
+## RocketMQ 解析消费并发（2026-12-04）
+
+- `app.parse.consume-thread-count` 默认 4，应用启动时校验有效范围 1–64（本项目暂用保护边界，并非 SDK 或供应商吞吐上限）；修改本地配置后重启应用生效。将 RocketMQ 消费线程池的最小和最大线程数同时设置为该值，消费批大小仍固定为 1。
+- 每条消息仍在所属 MQ 消费线程中同步调用 `ParseWorker.consume`，处理完单个有界单元后返回原有消费状态，不再转入额外的业务线程池。PREPARE 完成后才派发 ASR/OCR，各识别单元不要求按序完成。领取、续租与结果写回保留数据库短事务、代数和执行令牌校验。
+- 单实例最多同时执行配置数量的消费回调，实际同时运行的解析单元取决于消息供应、单元依赖与外部资源。心跳及 Spring Task 线程池保持不变；观察外部识别限流、FFmpeg/内存占用、同主任务行锁等待以及心跳延迟后再考虑分类型限流或进一步扩容。
 
 ## ASR 与 OCR 的接入边界
 
@@ -225,7 +259,7 @@ MySQL DDL 可能隐式提交，不能把整个 V3 当作失败后自动完整回
 | 上传编号找资产 | SQL 持久关联 uploadId 与唯一资产 | 媒体资产记录保存在 MySQL，但 uploadId 到 mediaId 的完成回执在 Redis 保留 25 小时 | 让该编号的长期召回不依赖临时回执；两边都能通过媒体资产列表读取已保存视频 |
 | 补传 | 每轮重新查进度，等本轮结束后只补缺片 | 分片内部指数退避并带随机抖动重试 | 遵循用户确认的按轮流程，以服务端已确认集合裁决 |
 | 进度写入 | Lua 同时校验片号、摘要、数量与两键期限 | MinIO 成功后 SADD，再分别续期元数据与片号集合 | 减少 Redis 内部分更新；仍没有跨 MySQL/MinIO/Redis 的原子事务 |
-| 并发与归属 | 单用户、单实例，进程内锁串行化同一上传会话的关键操作 | 用户归属校验、Redisson 合并锁 | 先实现已确认范围；前端最多发 3 片不代表本后端同一会话三路并行 |
+| 并发与归属 | 单用户、单实例，3 个本地锁槽位；会话读写锁协调上传与合并/清理，分片互斥锁保护同一对象 | 用户归属校验、Redisson 合并锁 | 同一会话连续 3 片可并行写 MinIO；同槽的分片确认或会话独占操作可能排队 |
 | 解析与总结 | 本轮独立解析并保存文字，未接总结 | 上传与分析为独立入口；分析经 RocketMQ 派发，先构建 ASR/OCR 上下文再运行 Agent | 先验证解析、保存与重新读取，再决定后续总结接口 |
 | ASR 协议 | 固定 WAV 分片，经百炼 Data URI 同步接口提交；不依赖云端访问 MinIO | 约 60 秒 MP3 分片，通过可配置 HTTP multipart 上传并读取 text | 借鉴直接传文件内容，按实际选定厂商适配，不凭工具类名假设协议相同 |
 | OCR | 默认 Tesseract，可配置百炼 `qwen3.5-ocr`；固定 5 秒采样，数量有界 | Tesseract，场景变化及 30 秒补帧，再做相似帧过滤 | 固定采样有明确的上限，可能重复取帧或漏掉两次采样之间的短画面 |

@@ -12,6 +12,8 @@ app:
     # 准备好 RocketMQ、FFmpeg、Tesseract 和百炼 ASR 后开启。
     enabled: false
     nameserver: "<ROCKETMQ_NAMESERVER_HOST_PORT>"
+    # 每实例解析消费线程数（1–64），修改后重启应用生效；不是 MQ 消费批大小。
+    consume-thread-count: 4
     ffmpeg-command: "<FFMPEG_EXECUTABLE>"
     ffprobe-command: "<FFPROBE_EXECUTABLE>"
     ocr-provider: tesseract
