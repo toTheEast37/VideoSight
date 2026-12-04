@@ -67,6 +67,16 @@ class UploadRepositoryTest {
     }
 
     @Test
+    void latePartCannotShortenTheSessionDeadline() {
+        UploadSession session = repository.createOrFind(candidate(UUID.randomUUID().toString()));
+        repository.updateSession(session.uploadId(), UploadStatus.UPLOADING, session.expiresAt());
+        Instant newest = session.expiresAt().plusSeconds(60);
+        repository.extendExpiry(session.uploadId(), newest);
+        repository.extendExpiry(session.uploadId(), newest.minusSeconds(30));
+        assertThat(newRepository().findSession(session.uploadId()).orElseThrow().expiresAt()).isEqualTo(newest);
+    }
+
+    @Test
     void completedAssetCanBeReadByNewRepositoryAndRepeatedCompletionReturnsSameAsset() {
         UploadSession session = repository.createOrFind(candidate(UUID.randomUUID().toString()));
         repository.updateSession(session.uploadId(), UploadStatus.FINALIZING, session.expiresAt());

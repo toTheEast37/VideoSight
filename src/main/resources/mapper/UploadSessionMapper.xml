@@ -46,6 +46,11 @@
         WHERE upload_id = #{uploadId}
     </update>
 
+    <update id="extendExpiry">
+        UPDATE upload_session SET expires_at = #{expiresAt}, updated_at = #{now}
+        WHERE upload_id = #{uploadId} AND status = 'UPLOADING' AND expires_at &lt; #{expiresAt}
+    </update>
+
     <update id="markCleanupPending">
         UPDATE upload_session SET cleanup_pending = TRUE WHERE upload_id = #{uploadId}
     </update>

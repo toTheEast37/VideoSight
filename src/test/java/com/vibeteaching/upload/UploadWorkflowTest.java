@@ -28,12 +28,21 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -251,6 +260,124 @@ class UploadWorkflowTest {
         return RepositoryTestSupport.uploads(dataSource);
     }
 
+    @Test
+    void threePartWritesCanOverlapWhileCompletionWaitsForTheirConfirmation() throws Exception {
+        byte[] original = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+        byte[][] chunks = {Arrays.copyOfRange(original, 0, 4), Arrays.copyOfRange(original, 4, 8),
+                Arrays.copyOfRange(original, 8, 9)};
+        String hashes = hash(chunks[0]) + hash(chunks[1]) + hash(chunks[2]);
+        String id = service.initialize(new UploadService.InitializeRequest(UUID.randomUUID().toString(),
+                "并发样例.mp4", original.length, "video/mp4", hash(hashes.getBytes(StandardCharsets.UTF_8)))).uploadId();
+        CountDownLatch writing = new CountDownLatch(3);
+        CountDownLatch release = new CountDownLatch(1);
+        objects.beforePut = key -> {
+            if (key.startsWith("uploads/")) {
+                writing.countDown();
+                await(release);
+            }
+        };
+
+        var pool = Executors.newFixedThreadPool(4);
+        try {
+            List<Future<?>> uploads = new ArrayList<>();
+            for (int i = 0; i < chunks.length; i++) {
+                int index = i;
+                uploads.add(pool.submit(() -> uploadBytes(service, id, index, chunks[index])));
+            }
+            await(writing);
+            assertThat(service.status(id).uploadedChunks()).isEmpty();
+            CountDownLatch completing = new CountDownLatch(1);
+            Future<VideoAsset> asset = pool.submit(() -> {
+                completing.countDown();
+                return service.complete(id);
+            });
+            await(completing);
+            assertThatThrownBy(() -> asset.get(200, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+            release.countDown();
+            for (Future<?> upload : uploads) upload.get(5, TimeUnit.SECONDS);
+            assertThat(objects.bytes.get(asset.get(5, TimeUnit.SECONDS).objectKey())).containsExactly(original);
+            assertThat(newService().status(id).status()).isEqualTo(UploadStatus.COMPLETED);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void conflictingConcurrentRetryCannotOverwriteTheFirstPart() throws Exception {
+        String id = service.initialize(request()).uploadId();
+        CountDownLatch writing = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        objects.beforePut = key -> {
+            writing.countDown();
+            await(release);
+        };
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var first = pool.submit(() -> uploadPart(service, id, 0));
+            await(writing);
+            CountDownLatch retryStarted = new CountDownLatch(1);
+            var retry = pool.submit(() -> {
+                retryStarted.countDown();
+                uploadBytes(service, id, 0, new byte[]{8, 7, 6, 5});
+            });
+            await(retryStarted);
+            assertThatThrownBy(() -> retry.get(200, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+            release.countDown();
+            first.get(5, TimeUnit.SECONDS);
+            assertThatThrownBy(() -> retry.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class)
+                    .cause().isInstanceOfSatisfying(UploadException.class,
+                            error -> assertThat(error.getCode()).isEqualTo("CHUNK_CONFLICT"));
+            uploadPart(service, id, 0);
+            assertThat(objects.writes.get(partKey(id, 0))).isEqualTo(1);
+            assertThat(objects.bytes.get(partKey(id, 0))).containsExactly(part(0));
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void expiryScanSkipsAnActivePartAndHonorsItsRenewedDeadline() throws Exception {
+        String id = service.initialize(request()).uploadId();
+        uploadPart(service, id, 0);
+        CountDownLatch writing = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        objects.beforePut = key -> {
+            writing.countDown();
+            await(release);
+        };
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var upload = pool.submit(() -> uploadPart(service, id, 1));
+            await(writing);
+            clock.current = clock.current.plus(Duration.ofHours(2));
+            service.cleanupExpired();
+            assertThat(newRepository().findSession(id).orElseThrow().status()).isEqualTo(UploadStatus.UPLOADING);
+            assertThat(objects.bytes).containsKey(partKey(id, 0));
+            release.countDown();
+            upload.get(5, TimeUnit.SECONDS);
+            service.cleanupExpired();
+            assertThat(service.status(id).uploadedChunks()).containsExactly(0, 1);
+            clock.current = clock.current.plus(Duration.ofHours(2));
+            service.cleanupExpired();
+            assertThat(newRepository().findSession(id).orElseThrow().status()).isEqualTo(UploadStatus.EXPIRED);
+            assertThat(objects.bytes).isEmpty();
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(5, TimeUnit.SECONDS)).as("等待并发测试中的操作").isTrue();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(interrupted);
+        }
+    }
+
     private UploadService newService() { return new UploadService(newRepository(), progress, objects, properties, clock); }
 
     private static UploadService.InitializeRequest request() {
@@ -265,7 +392,10 @@ class UploadWorkflowTest {
     }
 
     private static void uploadPart(UploadService target, String uploadId, int index) {
-        byte[] content = part(index);
+        uploadBytes(target, uploadId, index, part(index));
+    }
+
+    private static void uploadBytes(UploadService target, String uploadId, int index, byte[] content) {
         target.uploadPart(uploadId, index, hash(content), content.length, new ByteArrayInputStream(content));
     }
 
@@ -296,7 +426,7 @@ class UploadWorkflowTest {
                 failNextInitialize = false;
                 throw new UploadException(HttpStatus.SERVICE_UNAVAILABLE, "UPLOAD_PROGRESS_UNAVAILABLE", "测试初始化失败");
             }
-            sessions.putIfAbsent(session.uploadId(), new HashMap<>());
+            sessions.putIfAbsent(session.uploadId(), new ConcurrentHashMap<>());
         }
         @Override public Map<Integer, String> snapshot(UploadSession session) {
             Map<Integer, String> value = sessions.get(session.uploadId());
@@ -315,9 +445,10 @@ class UploadWorkflowTest {
     }
 
     private static class MemoryObjects implements UploadObjectStore {
-        private final Map<String, byte[]> bytes = new HashMap<>();
-        private final Map<String, String> hashes = new HashMap<>();
-        private final Map<String, Integer> writes = new HashMap<>();
+        private final Map<String, byte[]> bytes = new ConcurrentHashMap<>();
+        private final Map<String, String> hashes = new ConcurrentHashMap<>();
+        private final Map<String, Integer> writes = new ConcurrentHashMap<>();
+        private Consumer<String> beforePut = key -> {};
         private boolean failNextPut;
 
         @Override public void ensureBucket() { }
@@ -325,6 +456,7 @@ class UploadWorkflowTest {
             return bytes.containsKey(key) ? Optional.of(new StoredObject(bytes.get(key).length, hashes.get(key))) : Optional.empty();
         }
         @Override public void put(String key, Path file, String contentType, String sha256) {
+            beforePut.accept(key);
             if (failNextPut) {
                 failNextPut = false;
                 throw new UploadException(HttpStatus.SERVICE_UNAVAILABLE, "OBJECT_STORAGE_UNAVAILABLE", "测试对象写入失败");

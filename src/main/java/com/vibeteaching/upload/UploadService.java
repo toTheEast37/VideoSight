@@ -22,7 +22,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -43,8 +45,12 @@ public class UploadService {
     private final UploadObjectStore objects;
     private final UploadProperties properties;
     private final Clock clock;
-    // 本地单实例边界：固定条带锁同时协调分片、完成和清理，避免无限增长的锁表。
-    private final ReentrantLock[] locks = new ReentrantLock[64];
+    private final LockSlot[] slots = {new LockSlot(), new LockSlot(), new LockSlot()};
+
+    private static final class LockSlot {
+        final ReentrantReadWriteLock lifecycle = new ReentrantReadWriteLock();
+        final ReentrantLock part = new ReentrantLock();
+    }
 
     public UploadService(UploadRepository repository, UploadProgressStore progress, UploadObjectStore objects,
                          UploadProperties properties, Clock clock) {
@@ -53,7 +59,6 @@ public class UploadService {
         this.objects = objects;
         this.properties = properties;
         this.clock = clock;
-        for (int i = 0; i < locks.length; i++) locks[i] = new ReentrantLock();
     }
 
     public SessionView initialize(InitializeRequest request) {
@@ -72,7 +77,7 @@ public class UploadService {
                 request.fileSize(), properties.chunkSize(), count, request.fileFingerprint(), request.contentType(),
                 UploadStatus.INITIALIZING, now.plus(properties.sessionTtl()), now, now);
         UploadSession existing = repository.createOrFind(candidate);
-        ReentrantLock lock = lock(existing.uploadId());
+        Lock lock = sessionSlot(existing.uploadId()).lifecycle.writeLock();
         lock.lock();
         try {
             UploadSession session = session(existing.uploadId());
@@ -95,7 +100,7 @@ public class UploadService {
 
     public SessionView status(String uploadId) {
         requireUuid(uploadId);
-        ReentrantLock lock = lock(uploadId);
+        Lock lock = sessionSlot(uploadId).lifecycle.readLock();
         lock.lock();
         try { return view(session(uploadId)); } finally { lock.unlock(); }
     }
@@ -103,7 +108,7 @@ public class UploadService {
     public void uploadPart(String uploadId, int index, String expectedDigest, long declaredLength, InputStream input) {
         requireUuid(uploadId);
         requireDigest(expectedDigest);
-        ReentrantLock lock = lock(uploadId);
+        Lock lock = sessionSlot(uploadId).lifecycle.readLock();
         lock.lock();
         Path temp = null;
         try {
@@ -113,23 +118,11 @@ public class UploadService {
             if (declaredLength >= 0 && declaredLength != size) throw invalid("分片大小与会话不符");
             requireNotExpired(session);
             if (session.status() != UploadStatus.UPLOADING) throw conflict("UPLOAD_STATE_CONFLICT", "当前会话不能继续写入分片，请查询上传结果");
-            Map<Integer, String> current = progress.snapshot(session);
-            if (current.containsKey(index) && !current.get(index).equals(expectedDigest)) {
-                throw conflict("CHUNK_CONFLICT", "同一分片序号的内容不一致");
-            }
             temp = temporaryFile();
             MessageDigest digest = sha256();
             long actual = copyBounded(input, temp, size, digest);
             if (actual != size || !hex(digest.digest()).equals(expectedDigest)) throw invalid("分片长度或校验摘要不匹配");
-            String key = partKey(uploadId, index);
-            var previous = objects.stat(key);
-            if (previous.isPresent() && (previous.get().size() != size || !expectedDigest.equals(previous.get().sha256()))) {
-                throw conflict("CHUNK_CONFLICT", "已存分片与本次内容不一致，请重新选择原文件");
-            }
-            if (previous.isEmpty()) objects.put(key, temp, "application/octet-stream", expectedDigest);
-            Instant expiry = clock.instant().plus(properties.sessionTtl());
-            repository.updateSession(uploadId, UploadStatus.UPLOADING, expiry);
-            progress.recordPart(session(uploadId), index, expectedDigest);
+            storeVerifiedPart(session, index, expectedDigest, size, temp);
         } catch (IOException exception) {
             throw unavailable("LOCAL_IO_UNAVAILABLE", "临时文件读写失败，分片未确认成功，请稍后重试");
         } finally {
@@ -138,9 +131,33 @@ public class UploadService {
         }
     }
 
+    private void storeVerifiedPart(UploadSession session, int index, String expectedDigest, long size,
+                                   Path temp) {
+        String uploadId = session.uploadId();
+        // 同一会话的连续三个序号各占一槽；相同序号的重试总是进入同一槽。
+        Lock partLock = slots[Math.floorMod((long) uploadId.hashCode() + index, slots.length)].part;
+        partLock.lock();
+        try {
+            String recorded = progress.snapshot(session).get(index);
+            if (recorded != null && !recorded.equals(expectedDigest)) {
+                throw conflict("CHUNK_CONFLICT", "同一分片序号的内容不一致");
+            }
+            String key = partKey(uploadId, index);
+            var previous = objects.stat(key);
+            if (previous.isPresent() && (previous.get().size() != size || !expectedDigest.equals(previous.get().sha256()))) {
+                throw conflict("CHUNK_CONFLICT", "已存分片与本次内容不一致，请重新选择原文件");
+            }
+            if (previous.isEmpty()) objects.put(key, temp, "application/octet-stream", expectedDigest);
+            repository.extendExpiry(uploadId, clock.instant().plus(properties.sessionTtl()));
+            progress.recordPart(session(uploadId), index, expectedDigest);
+        } finally {
+            partLock.unlock();
+        }
+    }
+
     public VideoAsset complete(String uploadId) {
         requireUuid(uploadId);
-        ReentrantLock lock = lock(uploadId);
+        Lock lock = sessionSlot(uploadId).lifecycle.writeLock();
         lock.lock();
         Path merged = null;
         try {
@@ -237,12 +254,12 @@ public class UploadService {
     public void cleanupExpired() {
         try {
             for (UploadSession completed : repository.findCleanupPending(20)) {
-                ReentrantLock lock = lock(completed.uploadId());
+                Lock lock = sessionSlot(completed.uploadId()).lifecycle.writeLock();
                 if (!lock.tryLock()) continue;
                 try { cleanupCompleted(completed); } finally { lock.unlock(); }
             }
             for (UploadSession candidate : repository.findExpired(clock.instant(), 20)) {
-                ReentrantLock lock = lock(candidate.uploadId());
+                Lock lock = sessionSlot(candidate.uploadId()).lifecycle.writeLock();
                 if (!lock.tryLock()) continue;
                 try {
                     UploadSession current = session(candidate.uploadId());
@@ -298,7 +315,7 @@ public class UploadService {
         if (file != null) try { Files.deleteIfExists(file); } catch (IOException exception) { log.warn("临时文件删除失败，将保留于忽略目录供排查"); }
     }
 
-    private ReentrantLock lock(String id) { return locks[(id.hashCode() & Integer.MAX_VALUE) % locks.length]; }
+    private LockSlot sessionSlot(String id) { return slots[Math.floorMod(id.hashCode(), slots.length)]; }
     private static String partKey(String id, int index) { return "uploads/" + id + "/parts/" + index; }
     private static long partSize(UploadSession session, int index) { return Math.min(session.chunkSize(), session.fileSize() - (long) index * session.chunkSize()); }
     public static MessageDigest sha256() {
