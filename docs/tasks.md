@@ -2,6 +2,7 @@
 
 ## 当前状态
 
+- 2026-12-04：解析消费线程数配置化（默认 4，消费批大小仍为 1），35 项定向回归全部通过；尚未进行真实服务吞吐压测。
 - 2026-12-03：定时任务线程池改造已实现，新增 6 项并发及容器测试通过；19 项回环网络测试已由用户在普通 PowerShell 补测通过，Java 分批合计 101 项通过、8 项默认跳过，详见下节。
 - 当前成果：上传、视频文字解析与后台可靠性已有真实服务证据。2026-11-23 接入 MySQL 片段向量与单视频问答，2026-11-24 完成同一视频的子问题拆解、审查与单轮补证。
 - 当前范围：本地单人、单后端实例，支持上传、文字解析和基于当前视频原文的单轮问答。整段字幕总结、跨视频检索和多轮记忆继续暂缓。
@@ -11,6 +12,20 @@
 - 技术落地：MySQL 保存上传记录、解析事实和派生向量。MinIO 保存原视频和识别输入，Redis 保存临时上传进度。V3 合并解析派发状态，V4 只新增问答向量表。
 - 页面名称仍为 VideoSight，保留现有上传及历史资产标识。开发暂用参数与当前方案分别由 requirements-v0.1.md、technical-notes.md 维护。
 - 2026-11-23 先完成固定语料对照，再将加权召回接入实际资产。正式路径在 Java 中计算相似度，使用现有 MySQL。
+
+## RocketMQ 解析消费并发（2026-12-04）
+
+- 实现：`app.parse.consume-thread-count` 默认 4，取值范围 1–64，重启生效。最小和最大消费线程均使用该值，批大小固定 1；状态机、数据库迁移、心跳、定时任务池及 MQ 成功/重投语义未改动。
+- 本轮以 GitHub `dev` 的 `062c488` 为基线，在独立目录复原并核对变更文件 Git blob 摘要后实施。未提交或推送。
+- 自动化：新增 `RocketMqParseTransportTest` 7 项（默认、合法覆盖、非法输入与实际 SDK 设置）；新增 1 项并发工作流测试，使用 H2/MyBatis-Plus/Flyway 真实仓储与受控识别替身，两个同主任务 ASR/OCR 同时处于 RUNNING，运行中重复投递 ASR 不再调用识别，结束后重新创建读取服务验证持久化文字及 SUCCEEDED 状态。
+- 实际定向回归共 35 项，0 失败、0 错误、0 跳过，BUILD SUCCESS。包含装配 7 项、解析工作流 6 项、解析仓储 16 项、定时任务 5 项与容器 1 项。日志 `work/parse-consumer-concurrency-test.log`。未启动真实 Broker、MinIO 或外部识别服务，也未做吞吐压测；不能据此断言 4 线程是最优值或吞吐提升 4 倍。
+
+实际验证命令：
+
+```powershell
+$agent = "$HOME\.m2\repository\org\mockito\mockito-core\5.17.0\mockito-core-5.17.0.jar"
+.\mvnw.cmd --offline --batch-mode "-DargLine=-javaagent:$agent" '-Dtest=RocketMqParseTransportTest,ParseWorkflowTest,ParseRepositoryTest,ParseScheduledTasksTest,ScheduledTaskContextTest' test
+```
 
 ## Spring Task 调度线程池改造（2026-12-03）
 

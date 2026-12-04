@@ -34,6 +34,7 @@ app:
   parse:
     enabled: false
     profile-version: v1
+    consume-thread-count: 4
     max-duration: 30m
     max-input-bytes: 268435456
     audio-segment-seconds: 60

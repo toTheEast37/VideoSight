@@ -160,7 +160,7 @@ class MediaPreparationIntegrationTest {
                 "", "", "qwen3.5-ocr", Duration.ofSeconds(3),
                 "", "", "", Duration.ofSeconds(3),
                 Duration.ofMinutes(2), Duration.ofMinutes(5), Duration.ofMinutes(10), 3, Duration.ofSeconds(10),
-                "", "media-integration", "producer", "consumer");
+                "", "media-integration", "producer", "consumer", 4);
     }
 
     private Path slide() throws IOException {
