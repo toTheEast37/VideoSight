@@ -1,6 +1,6 @@
 # 视频上传与文字解析技术记录
 
-更新日期：2026-12-04。产品要求以 requirements-v0.1.md 为准；以下区分当前代码、暂用参数和实际验证，不将短视频完整链路或独立工具检查推断为全部视频解析验收通过。
+更新日期：2026-12-08。产品要求以 requirements-v0.1.md 为准；以下区分当前代码、暂用参数和实际验证，不将短视频完整链路或独立工具检查推断为全部视频解析验收通过。
 
 ## 当前选择与边界
 
@@ -12,27 +12,25 @@
 - 默认 `app.upload.enabled=false`、`app.parse.enabled=false`。上传启用后才创建数据源、Flyway、Redis 和对象存储组件；两个开关均启用后才派发解析消息并连接消费者。基础页面启动不要求提供密钥，连接信息仅在被忽略的 `config/application-dev.yaml`。
 - 单后端实例、本地单人使用；本轮增加 RocketMQ Java 客户端 5.3.4。上传仍以固定条带锁协调同会话关键操作；解析以数据库短事务领取阶段，不引入 Redisson、用户表或内容秒传，不承诺跨实例协调。
 
-## Spring Task 定时任务线程池（2026-12-03）
+## Spring Task 定时任务线程池
 
-本轮只调整定时任务调度与执行的线程边界；上传清理算法、数据库、MQ 消费线程、解析心跳及状态机/事务保持不变。
+Spring Task 使用一个 `videosight-scheduler-*` 线程触发定时方法。定时方法通过 CAS 获取提交资格，然后调用 `execute()`。四个任务的业务操作由同一个工作线程池执行。
 
 | 任务 | 调度配置（默认值） | 实际业务执行线程 |
 | --- | --- | --- |
-| MinIO 上传过期及已完成会话补偿清理 | `app.upload.cleanup-delay-ms`：600000 ms | `videosight-scheduler-*`，同步执行 |
-| 解析消息派发 | `app.parse.dispatch-delay-ms`：2000 ms | `videosight-task-*` |
-| 解析恢复扫描 | `app.parse.recovery-delay-ms`：15000 ms | `videosight-task-*` |
-| MQ 消费者连接检查 | `app.parse.mq-check-delay-ms`：15000 ms；`app.parse.mq-initial-delay-ms`：3000 ms | `videosight-task-*` |
+| MinIO 上传过期及已完成会话补偿清理 | `app.upload.cleanup-delay-ms` 为 600000 ms | `videosight-task-*` |
+| 解析消息派发 | `app.parse.dispatch-delay-ms` 为 2000 ms | `videosight-task-*` |
+| 解析恢复扫描 | `app.parse.recovery-delay-ms` 为 15000 ms | `videosight-task-*` |
+| MQ 消费者连接检查 | `app.parse.mq-check-delay-ms` 为 15000 ms，`app.parse.mq-initial-delay-ms` 为 3000 ms | `videosight-task-*` |
 
-- Spring Boot 自动创建 `ThreadPoolTaskScheduler`（Bean 名 `taskScheduler`），通过 `spring.task.scheduling.pool.size=2` 和 `thread-name-prefix` 设置两个调度线程。清理占用其中一个时，另一个仍可提交其他三个任务；线程没有固定角色。
-- `ScheduledTaskConfiguration` 在上传与解析均启用时注册专用的 `scheduledBusinessExecutor`：通过 JDK `ThreadPoolExecutor` 构造函数创建，core/max=2/2，keepAlive=0 ms，`ArrayBlockingQueue` 容量 3，自定义线程名称 `videosight-task-N`，拒绝使用 `AbortPolicy`。该有界队列存放扫描/检查的 Runnable，不是 RocketMQ 消息或解析单元本身。
-- `ParseScheduledTasks` 集中保留原有的三个 `@Scheduled(fixedDelayString = ...)`（含连接检查首次延迟），将原 `ParseDispatchScheduler.dispatch/recover` 与 `RocketMqParseTransport.connectConsumer` 作为同步业务方法交给工作线程。`connectConsumer` 与 `send` 仍共用原有 synchronized 锁，但调度入口不获取该锁，不阻塞调度线程。
-- 三个定时入口各自持有独立的 `AtomicBoolean`。调度线程使用 CAS 在 execute 前将 false 改为 true；已为 true 则跳过此次触发。true 表示正在提交、排队或执行，不仅仅是已开始执行。工作线程在 finally 释放；提交拒绝也释放并记录任务类型，后续定时触发重试。未预期的运行异常记录任务类型和异常类，不输出外部服务原始敏感响应。现有业务异常处理及日志保持原样。
-- 用户最终确认：异步三个任务的 fixedDelay 从调度方法返回时开始计时；例如派发耗时 5 秒、间隔 2 秒，期间 2 秒和 4 秒的触发可跳过，约第 6 秒的触发才可能提交下一轮（调度实际时间受线程及系统负载影响）。不额外自调度、不等待 Future，也不保证业务结束后必定再等完整间隔。MinIO 清理自身仍按同步执行完成计时。
-- 正常情况下三个类型最多共三个在途实例，两个工作线程执行时最多一个排队。因此队列容量 3 是暂用上界，不等于通常会积压三项；拒绝由压力测试主动填满队列验证。不同任务类型可并行，但派发与连接检查可能因既有 MQ 对象锁串行，占用工作线程；共享线程池全部忙时，其他业务需要等待，不承诺每次触发都立即执行。
-- Spring Boot 3.5.16 的任务执行自动配置检查 `@ConditionalOnMissingBean(Executor.class)`。专用线程池使用 `@Bean(defaultCandidate = false, destroyMethod = "shutdown")`，并以 `@Qualifier("scheduledBusinessExecutor")` 注入，不阻止原 `applicationTaskExecutor` 自动配置；VideoContentController 的 StreamingResponseBody 异步执行器不会被本轮替换。
-- 关闭时 Spring 停止定时调度，`ParseScheduledTasks` 的 PreDestroy 关闭接单并调用 shutdown，最多等待 10 秒让已接收任务结束；超时或关闭线程被中断时 shutdownNow 请求中断工作线程，单独释放尚未执行任务的各自标记，并在中断路径保留关闭线程的中断状态。组件依赖业务 Bean，正常销毁在其依赖销毁之前发生。中断不保证所有外部 IO 立即结束；不把关闭成功等同于外部业务成功。内存扫描任务丢失时，下次启动仍依靠既有 MySQL 持久状态及恢复扫描处理业务。
+- Spring Boot 通过 `spring.task.scheduling.pool.size=1` 配置 `taskScheduler`。`ScheduledTaskConfiguration` 在上传开启时创建 `scheduledBusinessExecutor`，核心和最大线程数均为 4，keepAlive 为 0 ms，队列为 `ArrayBlockingQueue<>(4)`，拒绝策略为 `AbortPolicy`，线程名为 `videosight-task-N`。队列元素是待执行的定时任务。专用池通过 `@Bean(defaultCandidate = false)` 和 `@Qualifier` 与 MVC 使用的 `applicationTaskExecutor` 隔离。
+- 上传开启即注册 `ScheduledTasks.cleanup`。解析和上传同时开启时，`ParseScheduledTasks` 注册三个解析定时入口（包括 MQ 连接检查的首次延迟）。四种入口共用 `ScheduledTasks` 的提交和关闭流程。已有 MQ 对象锁由工作线程获取。
+- 每类任务有独立的 `AtomicBoolean`，CAS 成功后占用标记，覆盖提交、排队和运行。后续触发遇到已占用的同类任务便跳过。工作线程在 `finally` 中释放标记，提交失败也会释放。拒绝提交记录任务类型，后续触发可以重试。未预期的运行异常仅记录任务类型和异常类。
+- 四类任务的 `fixedDelay` 均从定时方法返回时计时。以清理默认 10 分钟为例，清理若耗时 12 分钟，第 10 分钟的触发会被 CAS 跳过，约第 20 分钟的触发可提交下一轮，无需从清理完成再等满 10 分钟。
+- 每个 JVM 最多同时存在四个已提交的定时任务，清理阻塞占用一个工作线程，其余三个任务仍可提交和运行。派发与 MQ 连接检查可能在业务线程内等待同一把 MQ 对象锁。
+- 关闭时，`ScheduledTasks` 的 `@PreDestroy` 停止接单并调用 `shutdown()`，最多等待 10 秒处理已接收任务。超时或关闭线程被中断时，`shutdownNow()` 请求中断工作线程，并释放退回的排队任务的标记。关闭线程原有的中断状态会恢复。外部 IO 能否及时结束取决于其超时及中断处理。
 
-最新版恢复扫描继续传入 localOcrProfile，保留不同 OCR 配置的恢复规则。当前仍是单后端实例范围。CAS 只保证单 JVM 内同类型定时扫描不重叠，不取代数据库的代数、租约和条件更新，也不修改上传清理的并发控制。测试范围与限制见 tasks.md。
+CAS 去重的范围是同一 JVM 中同类型的定时任务。跨轮次重试依靠现有的 MySQL 持久状态、上传补偿清理及解析恢复扫描。验证记录见 [开发任务与验证记录](tasks.md#定时调度与业务执行隔离2026-12-08)。
 
 ## MyBatis-Plus 持久层
 
