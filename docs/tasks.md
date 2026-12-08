@@ -2,6 +2,7 @@
 
 ## 当前状态
 
+- 2026-12-08：四类定时任务统一交给独立的业务线程池，Spring Task 的一个线程负责触发和提交。
 - 2026-12-04：单实例上传改用 3 个固定锁槽位。同一视频的连续三个分片可同时写对象存储，同一片重传、合并和清理的并发验证见下节。
 
 - 2026-12-04：解析消费线程数配置化（默认 4，消费批大小仍为 1），35 项定向回归全部通过；尚未进行真实服务吞吐压测。
@@ -14,6 +15,23 @@
 - 技术落地：MySQL 保存上传记录、解析事实和派生向量。MinIO 保存原视频和识别输入，Redis 保存临时上传进度。V3 合并解析派发状态，V4 只新增问答向量表。
 - 页面名称仍为 VideoSight，保留现有上传及历史资产标识。开发暂用参数与当前方案分别由 requirements-v0.1.md、technical-notes.md 维护。
 - 2026-11-23 先完成固定语料对照，再将加权召回接入实际资产。正式路径在 Java 中计算相似度，使用现有 MySQL。
+
+## 定时调度与业务执行隔离（2026-12-08）
+
+- 本轮基于 GitHub `dev` 的 [`2784b6b`](https://github.com/toTheEast37/VideoSight/commit/2784b6b80435597ad46b05044cb1e692b37b1c75)，也是上次发布 PR 的源提交。上次发布将双池、CAS 去重和并发改动从 `dev` 带到 `main`，本轮继续把 MinIO 清理移入业务池，并将调度池和业务池调整为 1 和 4 个线程。[发布 PR #11](https://github.com/toTheEast37/VideoSight/pull/11)
+- 最初的线程池改动在 PR #8 合入 `dev`，当时业务池只执行三类解析定时任务，MinIO 清理仍在调度线程同步运行。[线程池 PR #8](https://github.com/toTheEast37/VideoSight/pull/8)
+- 线程池配置和 MinIO 清理的 `fixedDelay` 计时方式见 [技术记录](technical-notes.md#spring-task-定时任务线程池)。
+
+| 验收 | 自动化用例 |
+| --- | --- |
+| 四类任务在业务池运行，清理阻塞期间其他任务继续执行 | `ScheduledTaskContextTest` 加载生产调度配置，用仓储替身阻塞真实 `UploadService.cleanupExpired()` 入口，核对四类任务的线程名和两个线程池配置。 |
+| 同类型任务排队、运行时均去重 | `ScheduledTasksTest` 先占用四个工作线程，逐类重复触发并核对队列每次只新增一项。四类任务都开始运行后再次重复触发，队列保持为空。 |
+| 异常、拒绝与关闭时释放标记 | `ScheduledTasksTest` 对四类任务注入异常和饱和拒绝，验证后续可再次提交。正常关闭处理已接收任务并停止接单。关闭线程被中断时，核对四个排队任务取消，标记清空，且保留关闭线程的中断状态。 |
+| 仅启用上传时仍触发清理 | `ScheduledTaskContextTest` 在解析关闭、解析定时组件及业务 Bean 均未注册时，验证清理在业务线程执行并可再次触发。 |
+
+- Java 全量 `clean verify` 构建成功并生成 Spring Boot JAR。122 项中 114 项通过、8 项按配置跳过，0 失败、0 错误。定时任务 7 项全部通过，其中容器测试 2 项。日志见 `work/scheduled-task-isolation-verify.log`。
+- `node --test src/test/js/parse-core.test.mjs src/test/js/upload-core.test.mjs` 共 22 项全部通过。
+- 清理阻塞用例使用仓储替身和真实 Spring 调度。默认跳过的是 6 项真实媒体工具测试、1 项真实 Redis 测试和 1 项真实 MySQL 测试。真实 MinIO、RocketMQ 服务的阻塞及关闭行为未实测。
 
 ## 单实例上传分片并发（2026-12-04）
 
@@ -38,7 +56,7 @@ $agent = "$HOME\.m2\repository\org\mockito\mockito-core\5.17.0\mockito-core-5.17
 
 ## Spring Task 调度线程池改造（2026-12-03）
 
-- 已确认方案：Spring Task 调度池 2 线程直接执行上传清理；解析消息派发、恢复扫描和 MQ 连接检查由独立的 2/2 通用线程池执行，队列 ArrayBlockingQueue 容量 3，keepAlive 0 ms，拒绝策略 AbortPolicy。三类任务各自 CAS 去重，保留原 fixedDelay 配置，并明确改为按调度方法返回时间计时。实现与关闭机制详见 [Spring Task 定时任务线程池](technical-notes.md#spring-task-定时任务线程池2026-12-03)。
+- 当时的方案为 Spring Task 调度池 2 线程直接执行上传清理，解析消息派发、恢复扫描和 MQ 连接检查由独立的 2/2 通用线程池执行。队列为容量 3 的 ArrayBlockingQueue，keepAlive 为 0 ms，拒绝策略为 AbortPolicy。三类解析任务各自通过 CAS 去重，保留原 fixedDelay 间隔并改为从调度方法返回时计时。
 - 范围：只迁移三个定时入口。不修改 UploadService、本身的清理算法与清理字段、MQ 消费线程、解析心跳、状态机、事务及数据库迁移文件。批量删除和清理租约继续作为独立后续任务。
 - 实际工作区：原本地 dev（adae469）未修改；其 .git 无法创建 index.lock，本机 GitHub 代理连接失败。最初检出本地记录 origin/dev（918c122）后，通过 GitHub 只读接口确认远端 dev 为 6119d0a（PR #6 合并提交），领先本地旧引用 3 个提交；比较远端 6119d0a 与本机已有 d6612d5，确认仅相差合并提交、文件差异为零。通过本地 Git bundle 从 d6612d5 建立独立 `work/scheduled-task-pool-current-dev` 的 `codex/scheduled-task-pool` 分支，在完全相同的最新版源码上实现并重新测试；保留新版 localOcrProfile 恢复规则。未取得实际远端合并提交对象，未暂存、提交或推送，原工作区与原 AgentLoop 分支未修改。以下仅记录最新版验证结果。
 
