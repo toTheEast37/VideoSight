@@ -87,6 +87,7 @@ public class VideoQaService {
             throw new QaException(HttpStatus.SERVICE_UNAVAILABLE, "QA_NOT_CONFIGURED", "视频问答尚未完成百炼配置");
         }
         TaskView task = parsing.byAsset(assetId);
+        AgentTrace.event("parseTask", Map.of("parseTaskId", task.taskId(), "parseStatus", task.status()));
         if (task.status() == TaskStatus.QUEUED || task.status() == TaskStatus.RUNNING) {
             throw new QaException(HttpStatus.CONFLICT, "QA_PARSE_RUNNING", "视频还在解析，请等待识别结果保存后再提问");
         }
@@ -95,6 +96,7 @@ public class VideoQaService {
         }
 
         List<Window> windows = windows(task.units());
+        AgentTrace.event("windows", Map.of("windowCount", windows.size()));
         Map<String, float[]> vectors = windows.isEmpty() ? Map.of() : windowVectors(assetId, windows);
         return new SearchContext(task, windows, vectors);
     }
@@ -102,16 +104,23 @@ public class VideoQaService {
     List<Source> retrieve(SearchContext context, String question, boolean rerank) {
         float[] queryVector = model.embed(List.of(question)).get(0);
         QueryTerms terms = queryTerms(question);
-        List<Window> selected = context.windows().stream()
-                .map(window -> new ScoredWindow(window, score(window, terms, queryVector, context.vectors().get(window.key()))))
+        List<ScoredWindow> ranking = context.windows().stream()
+                .map(window -> new ScoredWindow(window, cosine(queryVector, context.vectors().get(window.key())),
+                        coverage(terms.ordinary(), window.asr()), coverage(terms.visual(), window.ocr())))
                 .sorted(Comparator.comparingDouble(ScoredWindow::score).reversed()
                         .thenComparingLong(item -> item.window().startMs()))
-                .limit(rerank ? RERANK_CANDIDATES : TOP_WINDOWS)
-                .map(ScoredWindow::window)
-                .toList();
+                .limit(RERANK_CANDIDATES).toList();
+        List<Window> selected = ranking.stream().limit(rerank ? RERANK_CANDIDATES : TOP_WINDOWS)
+                .map(ScoredWindow::window).toList();
+        AgentTrace.detail("weightedRanking", () -> Map.of("candidates", ranking.stream().map(ScoredWindow::fields).toList(),
+                "selectedStartMs", selected.stream().map(Window::startMs).toList(), "forRerank", rerank));
         if (!rerank) return selected.stream().flatMap(window -> window.sources().stream()).toList();
-        return model.rerank(question, selected.stream().map(Window::text).toList()).stream()
-                .limit(TOP_WINDOWS).flatMap(index -> selected.get(index).sources().stream()).toList();
+        List<Integer> reordered = AgentTrace.step("rerank",
+                () -> model.rerank(question, selected.stream().map(Window::text).toList()));
+        List<Window> winners = reordered.stream().limit(TOP_WINDOWS).map(selected::get).toList();
+        AgentTrace.detail("reranked", () -> Map.of("orderedInputIndices", reordered,
+                "selectedStartMs", winners.stream().map(Window::startMs).toList()));
+        return winners.stream().flatMap(window -> window.sources().stream()).toList();
     }
 
     private List<Window> windows(List<UnitView> units) {
@@ -185,6 +194,7 @@ public class VideoQaService {
                 if (cached != null) vectors.put(row.contentKey(), cached);
             }
             List<String> missing = inputs.keySet().stream().filter(key -> !vectors.containsKey(key)).toList();
+            AgentTrace.event("vectorCache", Map.of("hits", vectors.size(), "misses", missing.size()));
             for (int offset = 0; offset < missing.size(); offset += QaModelClient.BATCH_SIZE) {
                 List<String> batch = missing.subList(offset, Math.min(missing.size(), offset + QaModelClient.BATCH_SIZE));
                 List<float[]> embedded = model.embed(batch.stream().map(inputs::get).toList());
@@ -247,11 +257,6 @@ public class VideoQaService {
         return WHITESPACE.matcher(normalized).replaceAll(" ").strip();
     }
 
-    private static double score(Window window, QueryTerms terms, float[] query, float[] document) {
-        return 0.60 * cosine(query, document) + 0.25 * coverage(terms.ordinary(), window.asr())
-                + 0.15 * coverage(terms.visual(), window.ocr());
-    }
-
     private static double coverage(Set<String> terms, String text) {
         if (terms.isEmpty()) return 0;
         return terms.stream().filter(text::contains).count() / (double) terms.size();
@@ -268,28 +273,29 @@ public class VideoQaService {
     }
 
     static Answer validateAnswer(TaskView task, List<Source> candidates, JsonNode response) {
-        if (response == null || !response.isObject()) throw QaException.invalidModelOutput();
+        if (response == null || !response.isObject()) throw invalidEvidence("INVALID_OBJECT");
         Status status;
         try {
             status = Status.valueOf(response.path("status").asText());
         } catch (IllegalArgumentException invalid) {
-            throw QaException.invalidModelOutput();
+            throw invalidEvidence("INVALID_STATUS");
         }
         JsonNode items = response.path("items");
         if (!items.isArray() || items.size() > 6 || items.isEmpty() != (status == Status.INSUFFICIENT_EVIDENCE)) {
-            throw QaException.invalidModelOutput();
+            throw invalidEvidence("ITEMS_STATUS_MISMATCH");
         }
         Map<String, Source> byId = candidates.stream().collect(Collectors.toMap(Source::id, source -> source));
         List<Item> validated = new ArrayList<>();
         for (JsonNode item : items) {
             String statement = text(item.path("text"), 1000);
             JsonNode references = item.path("citations");
-            if (!references.isArray() || references.isEmpty() || references.size() > 3) throw QaException.invalidModelOutput();
+            if (!references.isArray() || references.isEmpty() || references.size() > 3) throw invalidEvidence("INVALID_CITATION_COUNT");
             List<Source> citations = new ArrayList<>();
             for (JsonNode reference : references) {
                 Source source = byId.get(reference.path("id").asText());
                 String quote = text(reference.path("quote"), 400);
-                if (source == null || !source.text().contains(quote)) throw QaException.invalidModelOutput();
+                if (source == null) throw invalidEvidence("UNKNOWN_SOURCE_ID");
+                if (!source.text().contains(quote)) throw invalidEvidence("QUOTE_NOT_IN_SOURCE");
                 citations.add(new Source(source.id(), source.kind(), source.startMs(), source.endMs(), quote));
             }
             validated.add(new Item(statement, List.copyOf(citations)));
@@ -297,9 +303,14 @@ public class VideoQaService {
         return result(task, status, List.copyOf(validated));
     }
 
+    private static QaException invalidEvidence(String reason) {
+        AgentTrace.event("validationRejected", Map.of("reason", reason));
+        return QaException.invalidModelOutput();
+    }
+
     private static String text(JsonNode node, int limit) {
         if (!node.isTextual() || node.textValue().isBlank() || node.textValue().length() > limit) {
-            throw QaException.invalidModelOutput();
+            throw invalidEvidence("INVALID_TEXT");
         }
         return node.textValue().strip();
     }
@@ -316,6 +327,12 @@ public class VideoQaService {
         boolean empty() { return windows.isEmpty(); }
     }
     private record Window(long startMs, String key, String text, String asr, String ocr, List<Source> sources) { }
-    private record ScoredWindow(Window window, double score) { }
+    private record ScoredWindow(Window window, double cosine, double asr, double ocr) {
+        double score() { return 0.60 * cosine + 0.25 * asr + 0.15 * ocr; }
+        Map<String, ?> fields() {
+            return Map.of("startMs", window.startMs(), "cosine", cosine, "asrCoverage", asr,
+                    "ocrCoverage", ocr, "score", score(), "sourceIds", window.sources().stream().map(Source::id).toList());
+        }
+    }
     private record QueryTerms(Set<String> ordinary, Set<String> visual) { }
 }

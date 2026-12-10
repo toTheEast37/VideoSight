@@ -18,9 +18,8 @@
 
     <main>
       <section class="intro" aria-labelledby="page-title">
-        <p class="eyebrow">从一份视频开始</p>
-        <h1 id="page-title">把视频存好，<br>随时回来继续。</h1>
-        <p class="intro-description">在续传有效期内，刷新页面后重新选择原视频，就能继续上传剩余部分。</p>
+        <h1 id="page-title">视频资料库</h1>
+        <p class="intro-description">上传视频、查看语音与画面文字，基于原文证据提问。</p>
       </section>
 
       <div class="workspace">
@@ -114,14 +113,18 @@
       </section>
       <section class="panel qa-panel" id="qa-panel" aria-labelledby="qa-title" hidden>
         <div class="section-heading">
-          <div><h2 id="qa-title">视频问答</h2><p class="qa-asset" id="qa-asset"></p></div>
+          <div class="qa-title-group"><span class="qa-title-icon" aria-hidden="true">✧</span>
+            <div><h2 id="qa-title">视频问答</h2><p class="qa-asset" id="qa-asset"></p></div>
+          </div>
           <button class="text-button" id="qa-close" type="button">收起</button>
         </div>
         <form id="qa-form">
-          <label for="qa-question">问题</label>
+          <label for="qa-question">向这个视频提问</label>
           <textarea id="qa-question" name="question" rows="2" maxlength="500" required
-            placeholder="这段视频讲了什么？"></textarea>
-          <button class="button button-primary" id="qa-submit" type="submit">查证并回答</button>
+            placeholder="例如：讲者提到了哪些关键步骤？"></textarea>
+          <div class="qa-form-actions"><span>依据已识别的语音与画面文字回答</span>
+            <button class="button button-primary" id="qa-submit" type="submit">查证并回答</button>
+          </div>
         </form>
         <p class="notice" id="qa-notice" role="status" aria-live="polite"></p>
         <div id="qa-result" aria-live="polite"></div>

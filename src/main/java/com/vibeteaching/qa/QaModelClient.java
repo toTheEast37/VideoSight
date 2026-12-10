@@ -4,12 +4,14 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.net.SocketTimeoutException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import okhttp3.HttpUrl;
 import okhttp3.MediaType;
@@ -19,6 +21,7 @@ import okhttp3.RequestBody;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 
@@ -61,16 +64,24 @@ public class QaModelClient {
 
     private final QaProperties properties;
     private final ObjectMapper json;
-    private final OkHttpClient http = new OkHttpClient.Builder()
-            .retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false).build();
+    private final OkHttpClient http;
 
+    @Autowired
     public QaModelClient(QaProperties properties, ObjectMapper json) {
+        this(properties, json, new OkHttpClient.Builder()
+                .retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false)
+                .connectTimeout(properties.timeout()).readTimeout(properties.timeout())
+                .writeTimeout(properties.timeout()).build());
+    }
+
+    QaModelClient(QaProperties properties, ObjectMapper json, OkHttpClient http) {
         this.properties = properties;
         this.json = json;
+        this.http = http;
     }
 
     public List<float[]> embed(List<String> inputs) {
-        JsonNode rows = post("embeddings", Map.of("model", properties.embeddingModel(), "input", inputs,
+        JsonNode rows = post("embedding", "embeddings", Map.of("model", properties.embeddingModel(), "input", inputs,
                 "encoding_format", "float")).path("data");
         if (!rows.isArray() || rows.size() != inputs.size()) throw QaException.invalidModelOutput();
         float[][] vectors = new float[inputs.size()][];
@@ -102,16 +113,16 @@ public class QaModelClient {
     }
 
     public JsonNode answer(String question, List<VideoQaService.Source> sources) {
-        return chat(INSTRUCTIONS, Map.of("question", question, "evidence", sources));
+        return chat("answer", INSTRUCTIONS, Map.of("question", question, "evidence", sources));
     }
 
     public JsonNode plan(String question) {
-        return chat(PLAN, Map.of("question", question));
+        return chat("plan", PLAN, Map.of("question", question));
     }
 
     public JsonNode review(String originalQuestion, String question, VideoQaService.Answer draft,
                            List<VideoQaService.Source> sources) {
-        return chat(REVIEW, Map.of("originalQuestion", originalQuestion, "question", question,
+        return chat("review", REVIEW, Map.of("originalQuestion", originalQuestion, "question", question,
                 "status", draft.status(), "draft", draft.items(), "evidence", sources));
     }
 
@@ -121,7 +132,7 @@ public class QaModelClient {
         }
         HttpUrl endpoint = properties.endpoint().newBuilder()
                 .encodedPath("/api/v1/services/rerank/text-rerank/text-rerank").build();
-        JsonNode results = post(endpoint, Map.of("model", properties.rerankModel(),
+        JsonNode results = post("rerank", endpoint, Map.of("model", properties.rerankModel(),
                 "input", Map.of("query", query, "documents", documents),
                 "parameters", Map.of("top_n", documents.size()))).path("output").path("results");
         if (!results.isArray() || results.size() != documents.size()) throw QaException.invalidModelOutput();
@@ -137,13 +148,15 @@ public class QaModelClient {
                     || !Double.isFinite(score) || score < 0 || score > 1) throw QaException.invalidModelOutput();
             matches.add(new RankedDocument(index, score));
         }
+        AgentTrace.detail("rerankScores", () -> Map.of("scores", matches.stream()
+                .map(doc -> Map.of("inputIndex", doc.index(), "relevance", doc.score())).toList()));
         return matches.stream().sorted(Comparator.comparingDouble(RankedDocument::score).reversed()
                         .thenComparingInt(RankedDocument::index))
                 .map(RankedDocument::index).toList();
     }
 
-    private JsonNode chat(String instructions, Map<String, ?> userInput) {
-        JsonNode choice = post("chat/completions", Map.of(
+    private JsonNode chat(String operation, String instructions, Map<String, ?> userInput) {
+        JsonNode choice = post(operation, "chat/completions", Map.of(
                 "model", properties.answerModel(), "enable_thinking", false, "temperature", 0.1,
                 "max_tokens", 2048, "response_format", Map.of("type", "json_object"),
                 "messages", List.of(Map.of("role", "system", "content", instructions),
@@ -159,16 +172,24 @@ public class QaModelClient {
         }
     }
 
-    private JsonNode post(String path, Map<String, ?> payload) {
-        return post(properties.endpoint().newBuilder().addPathSegments(path).build(), payload);
+    private JsonNode post(String operation, String path, Map<String, ?> payload) {
+        return post(operation, properties.endpoint().newBuilder().addPathSegments(path).build(), payload);
     }
 
-    private JsonNode post(HttpUrl url, Map<String, ?> payload) {
+    private JsonNode post(String operation, HttpUrl url, Map<String, ?> payload) {
+        return AgentTrace.step("model." + operation, () -> {
+            AgentTrace.event("modelRequest", Map.of("model", payload.get("model")));
+            return exchange(url, payload);
+        });
+    }
+
+    private JsonNode exchange(HttpUrl url, Map<String, ?> payload) {
         Request request = new Request.Builder().url(url).header("Authorization", "Bearer " + properties.apiKey())
                 .post(RequestBody.create(encode(payload), JSON)).build();
         var call = http.newCall(request);
         call.timeout().timeout(properties.timeout().toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
         try (Response response = call.execute()) {
+            AgentTrace.event("modelResponse", Map.of("httpStatus", response.code()));
             ResponseBody body = response.body();
             if (!response.isSuccessful() || body == null) {
                 throw new QaException(HttpStatus.BAD_GATEWAY, "QA_MODEL_UNAVAILABLE",
@@ -176,14 +197,32 @@ public class QaModelClient {
             }
             byte[] bytes = body.byteStream().readNBytes(MAX_RESPONSE_BYTES + 1);
             if (bytes.length > MAX_RESPONSE_BYTES) throw QaException.invalidModelOutput();
-            return json.readTree(bytes);
+            JsonNode result = json.readTree(bytes);
+            AgentTrace.detail("modelUsage", () -> tokenCounts(result));
+            return result;
         } catch (JsonProcessingException invalid) {
             throw QaException.invalidModelOutput();
         } catch (SocketTimeoutException timeout) {
+            AgentTrace.event("transportTimeout", Map.of("reason", "SOCKET_TIMEOUT"));
             throw new QaException(HttpStatus.GATEWAY_TIMEOUT, "QA_MODEL_TIMEOUT", "百炼问答服务超时，请稍后再试");
         } catch (IOException failure) {
+            if (failure instanceof InterruptedIOException && "timeout".equals(failure.getMessage())) {
+                AgentTrace.event("transportTimeout", Map.of("reason", "CALL_TIMEOUT"));
+                throw new QaException(HttpStatus.GATEWAY_TIMEOUT, "QA_MODEL_TIMEOUT", "百炼问答服务超时，请稍后再试");
+            }
             throw new QaException(HttpStatus.BAD_GATEWAY, "QA_MODEL_UNAVAILABLE", "暂时无法完成百炼问答请求，请稍后再试");
         }
+    }
+
+    private static Map<String, Long> tokenCounts(JsonNode result) {
+        Map<String, Long> counts = new LinkedHashMap<>();
+        if (result == null) return counts;
+        JsonNode usage = result.path("usage");
+        for (String key : List.of("prompt_tokens", "completion_tokens", "input_tokens", "output_tokens", "total_tokens")) {
+            JsonNode value = usage.path(key);
+            if (value.isIntegralNumber() && value.canConvertToLong() && value.longValue() >= 0) counts.put(key, value.longValue());
+        }
+        return counts;
     }
 
     private String encode(Object value) {
