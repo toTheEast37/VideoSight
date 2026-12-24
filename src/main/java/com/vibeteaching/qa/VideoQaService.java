@@ -36,6 +36,8 @@ import org.springframework.stereotype.Service;
 @ConditionalOnProperty(name = {"app.upload.enabled", "app.qa.enabled"}, havingValue = "true")
 public class VideoQaService {
     public static final int MAX_QUESTION_LENGTH = 500;
+    static final int MAX_ITEMS = 6;
+    static final int MAX_CITATIONS = 3;
     private static final long WINDOW_MS = 60_000;
     private static final int TOP_WINDOWS = 3;
     private static final int RERANK_CANDIDATES = 10;
@@ -276,7 +278,7 @@ public class VideoQaService {
             throw QaException.invalidModelOutput();
         }
         JsonNode items = response.path("items");
-        if (!items.isArray() || items.size() > 6 || items.isEmpty() != (status == Status.INSUFFICIENT_EVIDENCE)) {
+        if (!items.isArray() || items.size() > MAX_ITEMS || items.isEmpty() != (status == Status.INSUFFICIENT_EVIDENCE)) {
             throw QaException.invalidModelOutput();
         }
         Map<String, Source> byId = candidates.stream().collect(Collectors.toMap(Source::id, source -> source));
@@ -284,7 +286,9 @@ public class VideoQaService {
         for (JsonNode item : items) {
             String statement = text(item.path("text"), 1000);
             JsonNode references = item.path("citations");
-            if (!references.isArray() || references.isEmpty() || references.size() > 3) throw QaException.invalidModelOutput();
+            if (!references.isArray() || references.isEmpty() || references.size() > MAX_CITATIONS) {
+                throw QaException.invalidModelOutput();
+            }
             List<Source> citations = new ArrayList<>();
             for (JsonNode reference : references) {
                 Source source = byId.get(reference.path("id").asText());

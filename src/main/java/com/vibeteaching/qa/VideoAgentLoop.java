@@ -17,7 +17,7 @@ import org.springframework.stereotype.Service;
 @Service
 @ConditionalOnProperty(name = {"app.upload.enabled", "app.qa.enabled"}, havingValue = "true")
 public class VideoAgentLoop {
-    private static final int MAX_SUBQUESTIONS = 3;
+    static final int MAX_SUBQUESTIONS = 3;
     private final VideoQaService qa;
     private final QaModelClient model;
 

@@ -56,7 +56,7 @@ public class QaModelClient {
             如果问题本身问的是去哪里看，明确且有原文支持的位置就可以回答完整。
             如果现有证据能回答，直接修正草稿，留下有依据的结论和对应引文。若证据只支持部分结论，保留有依据的部分。
             相同主题、共同关键词和常识不能单独支持结论。原文未说明的事实不要猜测或补全。
-            在证据不足时，另给 nextQuery 字符串，指明要找的缺失事实。已有章节或表单线索可以放入检索词，避免猜测具体值。
+            在 nextQuery 中指明要找的缺失事实，已有章节或表单线索可以放入检索词，避免猜测具体值。无需补查时填空字符串。
             """ + EVIDENCE_FORMAT;
 
     private final QaProperties properties;
@@ -102,16 +102,16 @@ public class QaModelClient {
     }
 
     public JsonNode answer(String question, List<VideoQaService.Source> sources) {
-        return chat(INSTRUCTIONS, Map.of("question", question, "evidence", sources));
+        return chat(INSTRUCTIONS, QaResponseFormat.ANSWER, Map.of("question", question, "evidence", sources));
     }
 
     public JsonNode plan(String question) {
-        return chat(PLAN, Map.of("question", question));
+        return chat(PLAN, QaResponseFormat.PLAN, Map.of("question", question));
     }
 
     public JsonNode review(String originalQuestion, String question, VideoQaService.Answer draft,
                            List<VideoQaService.Source> sources) {
-        return chat(REVIEW, Map.of("originalQuestion", originalQuestion, "question", question,
+        return chat(REVIEW, QaResponseFormat.REVIEW, Map.of("originalQuestion", originalQuestion, "question", question,
                 "status", draft.status(), "draft", draft.items(), "evidence", sources));
     }
 
@@ -142,10 +142,10 @@ public class QaModelClient {
                 .map(RankedDocument::index).toList();
     }
 
-    private JsonNode chat(String instructions, Map<String, ?> userInput) {
+    private JsonNode chat(String instructions, QaResponseFormat format, Map<String, ?> userInput) {
         JsonNode choice = post("chat/completions", Map.of(
                 "model", properties.answerModel(), "enable_thinking", false, "temperature", 0.1,
-                "max_tokens", 2048, "response_format", Map.of("type", "json_object"),
+                "max_tokens", 2048, "response_format", format.forModel(properties.answerModel()),
                 "messages", List.of(Map.of("role", "system", "content", instructions),
                         Map.of("role", "user", "content", encode(userInput))))).path("choices").path(0);
         JsonNode content = choice.path("message").path("content");
