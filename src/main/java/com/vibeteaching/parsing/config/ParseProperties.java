@@ -11,10 +11,10 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
 public record ParseProperties(
         @DefaultValue("false") boolean enabled,
         @DefaultValue("v1") String profileVersion,
-        @DefaultValue("30m") Duration maxDuration,
-        @DefaultValue("268435456") long maxInputBytes,
+        @DefaultValue("1h") Duration maxDuration,
+        @DefaultValue("2147483648") long maxInputBytes,
         @DefaultValue("5") int frameIntervalSeconds,
-        @DefaultValue("360") int maxFrames,
+        @DefaultValue("720") int maxFrames,
         @DefaultValue("60") int audioSegmentSeconds,
         @DefaultValue("work/parse-tmp") Path tempDirectory,
         @DefaultValue("ffmpeg") String ffmpegCommand,
