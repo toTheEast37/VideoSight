@@ -1,11 +1,13 @@
 package com.vibeteaching.qa.web;
 
 import com.vibeteaching.parsing.ParseException;
+import com.vibeteaching.qa.AgentTrace;
 import com.vibeteaching.qa.QaException;
 import com.vibeteaching.qa.QaProperties;
 import com.vibeteaching.qa.VideoAgentLoop;
 import com.vibeteaching.qa.VideoQaService;
 import java.util.Map;
+import java.util.LinkedHashMap;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.dao.DataAccessException;
@@ -49,27 +51,33 @@ public class VideoQaController {
     }
 
     @ExceptionHandler(QaException.class)
-    ResponseEntity<Map<String, String>> qaError(QaException error) {
+    ResponseEntity<Map<String, Object>> qaError(QaException error) {
         return error(error.status(), error.code(), error.getMessage());
     }
 
     @ExceptionHandler(ParseException.class)
-    ResponseEntity<Map<String, String>> parseError(ParseException error) {
+    ResponseEntity<Map<String, Object>> parseError(ParseException error) {
         return error(error.status(), error.code(), error.getMessage());
     }
 
     @ExceptionHandler(DataAccessException.class)
-    ResponseEntity<Map<String, String>> unavailable() {
+    ResponseEntity<Map<String, Object>> unavailable() {
         return error(HttpStatus.SERVICE_UNAVAILABLE, "QA_DATABASE_UNAVAILABLE", "暂时无法读取或保存检索数据，请稍后再试");
     }
 
     @ExceptionHandler({HttpMessageNotReadableException.class, MethodArgumentTypeMismatchException.class})
-    ResponseEntity<Map<String, String>> invalid() {
+    ResponseEntity<Map<String, Object>> invalid() {
         return error(HttpStatus.BAD_REQUEST, "INVALID_QA_REQUEST", "问答请求格式不正确");
     }
 
-    private static ResponseEntity<Map<String, String>> error(HttpStatus status, String code, String message) {
-        return ResponseEntity.status(status).body(Map.of("code", code, "message", message));
+    private static ResponseEntity<Map<String, Object>> error(HttpStatus status, String code, String message) {
+        AgentTrace.event("httpError", Map.of("errorCode", code, "httpStatus", status.value()));
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("code", code);
+        body.put("message", message);
+        var diagnostics = AgentTrace.summary();
+        if (diagnostics != null) body.put("diagnostics", diagnostics);
+        return ResponseEntity.status(status).body(body);
     }
 
     public record Ask(String question) { }

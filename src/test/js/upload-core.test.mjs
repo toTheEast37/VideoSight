@@ -36,6 +36,7 @@ function createHarness() {
   const values = new Map();
   const state = {
     settings: { enabled: true, chunkSize: 4, maxFileSize: 100, maxRounds: 3, concurrency: 2,
+      maxParseInputBytes: 100, maxParseDurationSeconds: 3600,
       requestTimeoutMs: 1000, retryDelayMs: 0, fingerprintAlgorithm: FINGERPRINT_ALGORITHM },
     values, session: null, assets: [], initializations: 0, completions: 0, partWrites: [], inFlight: 0,
     failPart: () => false, failQuery: false, failComplete: false, loseInitializeResponse: false,
@@ -104,7 +105,14 @@ function createHarness() {
   };
   state.newPage = async () => {
     const elements = new Map([...html.matchAll(/id="([^"]+)"/g)].map(match => [match[1], new FakeElement()]));
-    globalThis.document = { getElementById: id => elements.get(id), createElement: () => new FakeElement(),
+    globalThis.document = { getElementById: id => elements.get(id), createElement: tag => {
+      const element = new FakeElement();
+      if (tag === 'video') {
+        element.duration = state.duration;
+        queueMicrotask(() => element.onloadedmetadata?.());
+      }
+      return element;
+    },
       createTextNode: textContent => ({ textContent }) };
     globalThis.localStorage = state.storage;
     globalThis.fetch = state.fetch;
@@ -119,6 +127,27 @@ function createHarness() {
   };
   return state;
 }
+
+test('上传前提示超长、超大和未知时长，仍可保存原片', async () => {
+  const harness = createHarness();
+  harness.settings.maxParseInputBytes = 8;
+  const page = await harness.newPage();
+  assert.match(page.elements.get('settings-summary').textContent, /8 B、60 分钟/);
+  const file = new File(['abcd'], 'clip.mp4', { type: 'video/mp4' });
+  harness.duration = 3600;
+  await page.choose(file);
+  assert.doesNotMatch(page.elements.get('file-meta').textContent, /超过/);
+  harness.duration = 3601;
+  await page.choose(file);
+  assert.match(page.elements.get('file-meta').textContent, /超过解析时长上限/);
+  harness.duration = NaN;
+  await page.choose(file);
+  assert.match(page.elements.get('file-meta').textContent, /无法预读时长/);
+  await page.choose(new File(['abcdefghijkl'], 'large.mp4', { type: 'video/mp4' }));
+  assert.match(page.elements.get('file-meta').textContent, /超过解析大小上限/);
+  await page.click('upload-button');
+  assert.equal(harness.completions, 1);
+});
 
 test('纯逻辑：逐片摘要绑定内容，且同一内容可以重新匹配', async () => {
   const file = new File(['abcdefghijkl'], 'clip.mp4', { type: 'video/mp4' });

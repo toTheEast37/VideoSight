@@ -14,7 +14,7 @@ export class UploadError extends Error {
 export function formatBytes(bytes) {
   if (!Number.isFinite(bytes) || bytes < 0) return '未知大小';
   if (bytes < 1024) return `${bytes} B`;
-  const units = ['KB', 'MB', 'GB', 'TB'];
+  const units = ['KiB', 'MiB', 'GiB', 'TiB'];
   let value = bytes / 1024;
   let index = 0;
   while (value >= 1024 && index < units.length - 1) { value /= 1024; index += 1; }

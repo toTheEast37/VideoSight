@@ -2,6 +2,7 @@ import { FINGERPRINT_ALGORITHM, UploadError, formatBytes, bytesForParts, fingerp
   missingParts, readResumeRecords, saveResumeRecord, runUploadRounds } from './upload-core.mjs';
 import { createParsingPanel } from './parsing.js';
 import { createQaPanel } from './qa.js';
+import { formatSourceTime } from './parse-core.mjs';
 
 const parsing = createParsingPanel();
 const qa = createQaPanel(openPreview);
@@ -66,13 +67,16 @@ async function initialize() {
 async function loadSettings() {
   try {
     settings = await request('/api/upload-settings');
-    const integerFields = ['chunkSize', 'maxFileSize', 'maxRounds', 'concurrency', 'requestTimeoutMs'];
+    const integerFields = ['chunkSize', 'maxFileSize', 'maxRounds', 'concurrency', 'requestTimeoutMs',
+      'maxParseInputBytes', 'maxParseDurationSeconds'];
     if (integerFields.some(field => !Number.isSafeInteger(settings[field]) || settings[field] <= 0)
       || !Number.isSafeInteger(settings.retryDelayMs) || settings.retryDelayMs < 0
       || settings.fingerprintAlgorithm !== FINGERPRINT_ALGORITHM) {
       throw new UploadError('上传设置无法识别，请检查服务配置后刷新页面。');
     }
-    ui['settings-summary'].textContent = `单个视频不超过 ${formatBytes(settings.maxFileSize)}`;
+    const seconds = settings.maxParseDurationSeconds;
+    const durationLimit = seconds % 60 === 0 ? `${seconds / 60} 分钟` : `${seconds} 秒`;
+    ui['settings-summary'].textContent = `上传上限 ${formatBytes(settings.maxFileSize)} · 解析上限 ${formatBytes(settings.maxParseInputBytes)}、${durationLimit}`;
     if (!settings.enabled) notice('视频上传尚未启用。请先完成本地存储服务的配置，再刷新页面。', 'error');
     else if (storageReady) notice('选择视频即可开始。若之前上传过一部分，请重新选择同一份原文件。');
   } catch (error) { settings = null; notice(error.message, 'error'); }
@@ -100,6 +104,7 @@ async function selectFile(file) {
     if (file.size === 0) throw new UploadError('不能上传空文件，请重新选择视频。');
     if (file.size > settings.maxFileSize) throw new UploadError(`文件超过 ${formatBytes(settings.maxFileSize)}，请重新选择。`);
     if (!contentTypeFor(file)) throw new UploadError('当前支持 MP4、WebM 和 MOV 视频，请重新选择。');
+    showParseEligibility(file);
     // 老会话使用原来的分片大小，不能因服务设置变化而产生不同的文件身份。
     const candidates = [...records].reverse().filter(item => !item.superseded && item.fileSize === file.size);
     const chunkSizes = [...new Set([...candidates.map(item => item.chunkSize), settings.chunkSize])];
@@ -129,6 +134,34 @@ async function selectFile(file) {
     ui['file-tag'].textContent = '无法开始';
     showUploadError(error);
   } finally { setBusy(false); }
+}
+
+function showParseEligibility(file) {
+  const size = formatBytes(file.size);
+  const meta = ui['file-meta'];
+  if (file.size > settings.maxParseInputBytes) {
+    meta.textContent = `${size} · 超过解析大小上限，可以仅上传保存`;
+    return;
+  }
+  const video = document.createElement('video');
+  const url = URL.createObjectURL(file);
+  function finish() {
+    clearTimeout(timer);
+    video.onloadedmetadata = video.onerror = null;
+    if (selectedFile === file) {
+      const seconds = video.duration;
+      meta.textContent = Number.isFinite(seconds) && seconds > 0
+        ? `${size} · ${formatSourceTime(seconds * 1000)}${seconds > settings.maxParseDurationSeconds ? ' · 超过解析时长上限，可以仅上传保存' : ''}`
+        : `${size} · 无法预读时长，开始解析时由服务器检查`;
+    }
+    video.removeAttribute('src');
+    video.load();
+    URL.revokeObjectURL(url);
+  }
+  const timer = setTimeout(finish, 5000);
+  video.preload = 'metadata';
+  video.onloadedmetadata = video.onerror = finish;
+  video.src = url;
 }
 
 async function inspectSession() {
