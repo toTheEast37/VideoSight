@@ -30,7 +30,6 @@ import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.DependsOn;
 import org.springframework.http.HttpStatus;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 @Service
@@ -250,7 +249,6 @@ public class UploadService {
         }
     }
 
-    @Scheduled(fixedDelayString = "${app.upload.cleanup-delay-ms:600000}")
     public void cleanupExpired() {
         try {
             for (UploadSession completed : repository.findCleanupPending(20)) {

@@ -4,7 +4,7 @@ spring:
   task:
     scheduling:
       pool:
-        size: 2
+        size: 1
       thread-name-prefix: videosight-scheduler-
   servlet:
     multipart:
