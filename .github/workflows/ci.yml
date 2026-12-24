@@ -36,5 +36,5 @@ jobs:
       - name: 构建并运行 Java 检查
         run: bash ./mvnw --batch-mode verify
 
-      - name: 运行前端上传与解析检查
-        run: node --test src/test/js/upload-core.test.mjs src/test/js/parse-core.test.mjs
+      - name: 运行前端上传、解析与问答检查
+        run: node --test src/test/js/upload-core.test.mjs src/test/js/parse-core.test.mjs src/test/js/qa.test.mjs

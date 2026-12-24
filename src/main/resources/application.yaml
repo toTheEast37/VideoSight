@@ -28,18 +28,18 @@ app:
   qa:
     enabled: false
     embedding-model: qwen3.7-text-embedding-flash
-    answer-model: qwen-flash
+    answer-model: qwen4-max
     rerank-model: qwen3.7-text-rerank
-    timeout: 20s
+    timeout: 120s
   parse:
     enabled: false
     profile-version: v1
     consume-thread-count: 4
-    max-duration: 30m
-    max-input-bytes: 268435456
+    max-duration: 1h
+    max-input-bytes: 2147483648
     audio-segment-seconds: 60
     frame-interval-seconds: 5
-    max-frames: 360
+    max-frames: 720
     temp-directory: work/parse-tmp
     process-timeout: 5m
     asr-timeout: 3m

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+    <include resource="org/springframework/boot/logging/logback/defaults.xml"/>
+    <include resource="org/springframework/boot/logging/logback/console-appender.xml"/>
+    <springProperty scope="context" name="traceDir" source="app.qa.trace.directory" defaultValue="logs"/>
+    <appender name="AGENT_JSONL" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>${traceDir}/agent-trace.jsonl</file>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <fileNamePattern>${traceDir}/agent-trace.%d{yyyy-MM-dd}.%i.jsonl.gz</fileNamePattern>
+            <maxFileSize>10MB</maxFileSize>
+            <maxHistory>7</maxHistory>
+            <totalSizeCap>100MB</totalSizeCap>
+        </rollingPolicy>
+        <encoder>
+            <charset>UTF-8</charset>
+            <pattern>%msg%n</pattern>
+        </encoder>
+    </appender>
+    <logger name="videosight.agent.trace" level="INFO" additivity="false">
+        <appender-ref ref="AGENT_JSONL"/>
+    </logger>
+    <root level="INFO">
+        <appender-ref ref="CONSOLE"/>
+    </root>
+    <condition class="ch.qos.logback.core.boolex.IsPropertyDefinedCondition">
+        <key>LOG_FILE</key>
+    </condition>
+    <if>
+        <then>
+            <include resource="org/springframework/boot/logging/logback/file-appender.xml"/>
+            <root>
+                <appender-ref ref="FILE"/>
+            </root>
+        </then>
+    </if>
+</configuration>

@@ -8,6 +8,10 @@ import com.vibeteaching.upload.storage.UploadObjectStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.config.YamlPropertiesFactoryBean;
+import org.springframework.boot.context.properties.bind.Binder;
+import org.springframework.boot.context.properties.source.MapConfigurationPropertySource;
+import org.springframework.core.io.ClassPathResource;
 
 import javax.imageio.ImageIO;
 import java.awt.Color;
@@ -41,6 +45,35 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 @EnabledIfSystemProperty(named = "parse.media.integration", matches = "true")
 class MediaPreparationIntegrationTest {
     @TempDir Path temp;
+
+    @Test void defaultLimitsKeepEverySampleOfAnHourAndRejectOneSecondMore() throws Exception {
+        var yaml = new YamlPropertiesFactoryBean();
+        yaml.setResources(new ClassPathResource("application.yaml"));
+        var values = yaml.getObject();
+        values.setProperty("app.parse.temp-directory", temp.resolve("owned-work").toString());
+        values.setProperty("app.parse.ffmpeg-command", ffmpeg());
+        values.setProperty("app.parse.ffprobe-command", ffprobe());
+        var binder = new Binder(new MapConfigurationPropertySource(values));
+        var settings = binder.bind("app.parse", ParseProperties.class).get();
+        assertThat(settings.maxInputBytes()).isEqualTo(2L * 1024 * 1024 * 1024);
+        for (int seconds : List.of(3600, 3601)) {
+            Path video = temp.resolve(seconds + ".mp4");
+            run(List.of(ffmpeg(), "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=s=32x32:r=1",
+                    "-t", Integer.toString(seconds), "-c:v", "libx264", "-preset", "ultrafast", video.toString()));
+            MemoryStore store = new MemoryStore(video);
+            var media = new MediaPreparation(store, settings, new ObjectMapper());
+            if (seconds == 3600) {
+                var result = media.prepare(store.asset(), "hour", "attempt");
+                assertThat(result.inputs()).hasSize(720);
+                assertThat(result.inputs().get(719).startMs()).isEqualTo(3595000L);
+            } else {
+                RecognitionException error = assertThrows(RecognitionException.class,
+                        () -> media.prepare(store.asset(), "over", "attempt"));
+                assertThat(error.code()).isEqualTo("MEDIA_DURATION_LIMIT");
+                assertThat(store.objects).hasSize(1);
+            }
+        }
+    }
 
     @Test void fixedSamplesKeepTheActualStartAndIncludeTheShortFinalInterval() throws Exception {
         Path images = Files.createDirectory(temp.resolve("sequence"));
