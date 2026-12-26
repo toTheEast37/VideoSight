@@ -1,11 +1,31 @@
 import { formatSourceTime } from './parse-core.mjs';
 import { renderQaDiagnostics } from './qa-diagnostics.js';
 
-const statuses = new Set(['ANSWERED', 'PARTIAL', 'INSUFFICIENT_EVIDENCE']);
+const statuses = new Set(['ANSWERED', 'PARTIAL', 'INSUFFICIENT_EVIDENCE', 'FAILED']);
 const supplements = new Set(['NOT_NEEDED', 'COMPLETED', 'FAILED']);
+const progressIntervalMs = 2500;
+
+function routeLabel({ type, scope }) {
+  if (type === 'CHAT') return '基础交流';
+  if (type === 'VIDEO_SUMMARY') return scope === 'TOPIC' ? '专题总结' : '全片总结';
+  return '视频问答';
+}
+
+function validTask(task) {
+  if (typeof task?.question !== 'string' || !statuses.has(task.status) || !supplements.has(task.supplement)
+      || !Array.isArray(task.items)) return false;
+  if (task.type === 'VIDEO_SUMMARY' && !['GLOBAL', 'TOPIC'].includes(task.scope)) return false;
+  if (task.type === 'CHAT' || task.status === 'FAILED') {
+    return typeof task.message === 'string' && task.message.trim() && !task.items.length;
+  }
+  if (task.status === 'ANSWERED' && !task.items.length) return false;
+  return task.items.every(item => typeof item?.text === 'string' && item.text.trim()
+    && Array.isArray(item.citations) && item.citations.length > 0);
+}
 
 export function createQaPanel(openPreview) {
-  const ids = ['qa-panel', 'qa-asset', 'qa-close', 'qa-form', 'qa-question', 'qa-submit', 'qa-notice', 'qa-result'];
+  const ids = ['qa-panel', 'qa-asset', 'qa-close', 'qa-form', 'qa-question', 'qa-submit', 'qa-notice',
+    'qa-progress', 'qa-progress-label', 'qa-progress-bar', 'qa-result'];
   const ui = Object.fromEntries(ids.map(id => [id, document.getElementById(id)]));
   let asset;
   let request;
@@ -15,26 +35,78 @@ export function createQaPanel(openPreview) {
     ui['qa-notice'].dataset.tone = tone;
   }
 
+  function trackProgress(assetId, signal) {
+    // 这是当前视频的后台摘要进度。问答是否成功只看本次 POST 的结果。
+    let timer = setTimeout(poll, progressIntervalMs);
+    signal.addEventListener('abort', () => {
+      clearTimeout(timer);
+      ui['qa-progress'].hidden = true;
+    }, { once: true });
+
+    async function poll() {
+      try {
+        const response = await fetch(`/api/videos/${encodeURIComponent(assetId)}/summary-progress`, {
+          headers: { Accept: 'application/json' }, signal, cache: 'no-store', credentials: 'same-origin'
+        });
+        const progress = response.ok && await response.json();
+        if (signal.aborted) return;
+        if (progress) showProgress(progress);
+      } catch {
+        // 查询进度失败不打断问答。
+      }
+      if (!signal.aborted) timer = setTimeout(poll, progressIntervalMs);
+    }
+  }
+
+  function showProgress({ status, completed, total }) {
+    const panel = ui['qa-progress'];
+    const bar = ui['qa-progress-bar'];
+    const label = ui['qa-progress-label'];
+    if (status === 'IDLE') {
+      panel.hidden = true;
+      return;
+    }
+    let text;
+    if (status === 'RUNNING' || status === 'PREPARING') {
+      panel.hidden = false;
+      const known = Number.isSafeInteger(total) && Number.isSafeInteger(completed)
+        && total > 0 && completed >= 0 && completed <= total;
+      bar.hidden = !known;
+      if (known) {
+        bar.max = total;
+        bar.value = completed;
+      }
+      text = known ? `此视频的分段摘要已完成 ${completed} / ${total} 段` : '正在准备此视频的分段摘要…';
+    } else if (!panel.hidden && (status === 'READY' || status === 'FAILED')) {
+      bar.hidden = true;
+      text = status === 'READY' ? '此视频的分段摘要已就绪。' : '此视频的分段摘要准备失败。';
+    }
+    if (text && text !== label.textContent) label.textContent = text;
+  }
+
   function clear() {
     request?.abort();
     request = undefined;
     ui['qa-question'].value = '';
     ui['qa-submit'].disabled = false;
-    ui['qa-submit'].textContent = '查证并回答';
+    ui['qa-submit'].textContent = '发送提问';
     ui['qa-result'].replaceChildren();
     notice('');
   }
 
   function render(result, selected, traceId) {
     if (result.assetId !== selected.assetId || !Array.isArray(result.subquestions) || !result.subquestions.length
-      || result.subquestions.some(item => typeof item.question !== 'string' || !statuses.has(item.status)
-        || !supplements.has(item.supplement) || !Array.isArray(item.items))) {
+      || !result.subquestions.every(validTask)) {
       throw new Error('问答服务返回的结果无法识别。');
     }
-    notice(result.parsePartial ? '视频有部分识别未完成，本次使用已保存的文字。' : '');
+    const usesVideo = result.subquestions.some(item => item.type !== 'CHAT');
+    notice(result.parsePartial && usesVideo ? '视频有部分识别未完成，本次使用已保存的文字。' : '');
     for (const subquestion of result.subquestions) {
       const group = document.createElement('section');
       group.className = 'qa-subquestion';
+      const route = document.createElement('p');
+      route.className = 'qa-route';
+      route.textContent = routeLabel(subquestion);
       const heading = document.createElement('h3');
       heading.textContent = subquestion.question;
       const header = document.createElement('div');
@@ -42,10 +114,17 @@ export function createQaPanel(openPreview) {
       const badge = document.createElement('span');
       badge.className = 'qa-status-badge';
       badge.dataset.tone = subquestion.status === 'ANSWERED' ? 'success' : 'warning';
-      badge.textContent = { ANSWERED: '已回答', PARTIAL: '部分回答', INSUFFICIENT_EVIDENCE: '证据不足' }[subquestion.status];
+      badge.textContent = { ANSWERED: '已回答', PARTIAL: '部分回答', INSUFFICIENT_EVIDENCE: '证据不足',
+        FAILED: '执行失败' }[subquestion.status];
       header.append(heading, badge);
-      group.append(header);
-      if (subquestion.status !== 'ANSWERED' || subquestion.supplement === 'COMPLETED') {
+      group.append(route, header);
+      if (subquestion.message) {
+        const message = document.createElement('p');
+        message.className = subquestion.type === 'CHAT' ? 'qa-item qa-answer' : 'qa-subquestion-status';
+        if (subquestion.status !== 'ANSWERED') message.dataset.tone = 'warning';
+        message.textContent = subquestion.message;
+        group.append(message);
+      } else if (subquestion.status !== 'ANSWERED' || subquestion.supplement === 'COMPLETED') {
         const state = document.createElement('p');
         state.className = 'qa-subquestion-status';
         if (subquestion.supplement === 'FAILED') {
@@ -116,9 +195,10 @@ export function createQaPanel(openPreview) {
     // 多个子问题和补证串行执行；整次请求的等待时间要覆盖多次模型调用。
     const timeout = setTimeout(() => pending.abort(), 60 * 60 * 1000);
     ui['qa-submit'].disabled = true;
-    ui['qa-submit'].textContent = '正在核对证据…';
+    ui['qa-submit'].textContent = '正在处理…';
     ui['qa-result'].replaceChildren();
-    notice('正在拆解问题、查找并核对视频证据…');
+    notice('正在处理你的提问…');
+    trackProgress(selected.assetId, pending.signal);
     try {
       const response = await fetch(`/api/videos/${encodeURIComponent(selected.assetId)}/ask/agent`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
@@ -137,10 +217,11 @@ export function createQaPanel(openPreview) {
       if (request === pending) notice(pending.signal.aborted ? '问答请求等待超时，后端可能仍在处理。' : error.message, 'error');
     } finally {
       clearTimeout(timeout);
+      pending.abort();
       if (request === pending) {
         request = undefined;
         ui['qa-submit'].disabled = false;
-        ui['qa-submit'].textContent = '查证并回答';
+        ui['qa-submit'].textContent = '发送提问';
       }
     }
   });

@@ -6,15 +6,20 @@ const nodeLabels = {
   'retrieve': '混合检索', 'executor': '生成回答', 'model.answer': '生成回答',
   'critic': '证据审查', 'model.review': '证据审查', 'rerank': '重排',
   'model.rerank': '重排', 'validateDraft': '草稿校验', 'validateReview': '终审校验',
+  'partPreparation': '准备分段摘要', 'model.part': '提炼分段摘要',
+  'summary': '生成总结', 'model.summary': '生成总结',
+  'summaryReview': '审查总结', 'model.summary_review': '审查总结',
+  'chat': '基础交流', 'model.chat': '基础交流',
   'firstRound': '首轮问答', 'supplement': '补证'
 };
-const statusLabels = { ANSWERED: '已回答', PARTIAL: '部分回答', INSUFFICIENT_EVIDENCE: '证据不足' };
+const statusLabels = { ANSWERED: '已回答', PARTIAL: '部分回答', INSUFFICIENT_EVIDENCE: '证据不足', FAILED: '执行失败' };
 const errorLabels = {
   QA_MODEL_TIMEOUT: '调用超时', QA_MODEL_UNAVAILABLE: '模型服务不可用',
   QA_INVALID_MODEL_RESPONSE: '模型输出校验失败', QA_DATABASE_UNAVAILABLE: '数据库不可用',
   QA_RERANK_NOT_CONFIGURED: '重排模型未配置', INVALID_QA_REQUEST: '请求格式不正确'
 };
 const validationLabels = {
+  PART_QUOTE_NOT_IN_SOURCE: '分段要点的证据编号或引文无效',
   UNKNOWN_SOURCE_ID: '引用 ID 不在候选证据中', QUOTE_NOT_IN_SOURCE: '引文并非原文子串',
   INVALID_OBJECT: '输出对象格式错误', INVALID_STATUS: '回答状态无效',
   ITEMS_STATUS_MISMATCH: '回答状态与内容不匹配', INVALID_CITATION_COUNT: '引用数量无效',
@@ -106,7 +111,7 @@ export function renderQaDiagnostics(diagnostics, responseTraceId, subquestions =
       metric('补证找回', recovered + ' / ' + supplements.length, '补证后达到已回答的子问题'));
   body.append(metrics);
 
-  if (d.noEvidence) body.append(element('p', 'qa-diagnostic-note', '当前视频没有可用的文字窗口，已直接返回证据不足。'));
+  if (d.noEvidence) body.append(element('p', 'qa-diagnostic-note', '当前视频没有可用的文字窗口，视频相关任务缺少证据。'));
   else if (d.windowCount != null) {
     let note = '可用窗口 ' + d.windowCount + ' 个';
     if (d.cacheHits != null) note += ' · 向量缓存命中 ' + d.cacheHits + ' / ' + (d.cacheHits + d.cacheMisses) + ' 个不同内容';
@@ -149,8 +154,10 @@ export function renderQaDiagnostics(diagnostics, responseTraceId, subquestions =
 
   if (questions.length) {
     const evidence = element('section', 'qa-diagnostic-section');
-    evidence.append(heading('检索与补证'));
+    evidence.append(heading('分项处理结果'));
+    let showRankingHelp = false;
     for (const q of questions) {
+      const task = subquestions[q.index - 1];
       const row = element('div', 'qa-diagnostic-question');
       const trail = element('div', 'qa-status-path');
       const finalLabel = q.supplement === 'FAILED' ? '补证失败 · 保留首轮'
@@ -165,6 +172,14 @@ export function renderQaDiagnostics(diagnostics, responseTraceId, subquestions =
       trail.append(final);
       row.append(trail);
 
+      if (task?.type === 'CHAT' || task?.type === 'VIDEO_SUMMARY') {
+        const note = task.type === 'CHAT' ? '基础交流无需检索视频。'
+            : task.items.length ? '分段总结的来源见上方各要点引用。' : '本次总结没有可引用的要点。';
+        row.append(element('p', 'qa-diagnostic-note', note));
+        evidence.append(row);
+        continue;
+      }
+      if (q.evidence.length) showRankingHelp = true;
       for (const source of q.evidence) {
         const line = element('div', 'qa-rank-row');
         const identity = element('div', 'qa-rank-source');
@@ -181,7 +196,8 @@ export function renderQaDiagnostics(diagnostics, responseTraceId, subquestions =
           q.finalStatus == null ? '本次问答未完成，暂无最终引用证据。' : '最终回答没有引用证据。'));
       evidence.append(row);
     }
-    evidence.append(element('p', 'qa-diagnostic-note', '排名仅保留加权前十；首轮取前三。状态来自模型审查，准确性仍需核对原文。'));
+    if (showRankingHelp) evidence.append(element('p', 'qa-diagnostic-note',
+        '视频问答保留加权前十名，首轮取前三名。请对照原文核实回答。'));
     body.append(evidence);
   }
   body.append(traceFooter(responseTraceId || d.traceId));

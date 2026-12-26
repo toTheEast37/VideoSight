@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.ToIntFunction;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -38,7 +39,7 @@ public class VideoQaService {
     public static final int MAX_QUESTION_LENGTH = 500;
     static final int MAX_ITEMS = 6;
     static final int MAX_CITATIONS = 3;
-    private static final long WINDOW_MS = 60_000;
+    private static final long WINDOW_MS = SemanticSegmenter.MINUTE;
     private static final int TOP_WINDOWS = 3;
     private static final int RERANK_CANDIDATES = 10;
     private static final int MAX_ASR_CHARS = 2400;
@@ -85,10 +86,17 @@ public class VideoQaService {
     }
 
     SearchContext prepare(long assetId) {
+        return prepare(assetId, null);
+    }
+
+    SearchContext prepare(long assetId, String expectedTaskId) {
         if (!properties.ready()) {
             throw new QaException(HttpStatus.SERVICE_UNAVAILABLE, "QA_NOT_CONFIGURED", "视频问答尚未完成百炼配置");
         }
         TaskView task = parsing.byAsset(assetId);
+        if (expectedTaskId != null && !expectedTaskId.equals(task.taskId())) {
+            throw new QaException(HttpStatus.CONFLICT, "QA_TASK_CHANGED", "解析任务已更新，跳过旧任务的摘要");
+        }
         AgentTrace.event("parseTask", Map.of("parseTaskId", task.taskId(), "parseStatus", task.status()));
         if (task.status() == TaskStatus.QUEUED || task.status() == TaskStatus.RUNNING) {
             throw new QaException(HttpStatus.CONFLICT, "QA_PARSE_RUNNING", "视频还在解析，请等待识别结果保存后再提问");
@@ -278,7 +286,7 @@ public class VideoQaService {
         if (response == null || !response.isObject()) throw invalidEvidence("INVALID_OBJECT");
         Status status;
         try {
-            status = Status.valueOf(response.path("status").asText());
+            status = Status.fromModel(response.path("status").asText());
         } catch (IllegalArgumentException invalid) {
             throw invalidEvidence("INVALID_STATUS");
         }
@@ -312,7 +320,7 @@ public class VideoQaService {
         return QaException.invalidModelOutput();
     }
 
-    private static String text(JsonNode node, int limit) {
+    static String text(JsonNode node, int limit) {
         if (!node.isTextual() || node.textValue().isBlank() || node.textValue().length() > limit) {
             throw invalidEvidence("INVALID_TEXT");
         }
@@ -323,12 +331,32 @@ public class VideoQaService {
         return new Answer(task.assetId(), task.taskId(), task.status() == TaskStatus.PARTIAL, status, items);
     }
 
-    enum Status { ANSWERED, PARTIAL, INSUFFICIENT_EVIDENCE }
+    enum Status {
+        ANSWERED, PARTIAL, INSUFFICIENT_EVIDENCE, FAILED;
+
+        // FAILED 仅用于服务端报告混合请求中某一项执行失败，不能由模型自行给出。
+        static final List<Status> MODEL_VALUES = List.of(ANSWERED, PARTIAL, INSUFFICIENT_EVIDENCE);
+
+        static Status fromModel(String value) {
+            Status status = valueOf(value);
+            if (!MODEL_VALUES.contains(status)) throw new IllegalArgumentException();
+            return status;
+        }
+    }
     public record Source(String id, Kind kind, long startMs, long endMs, String text) { }
     public record Item(String text, List<Source> citations) { }
     public record Answer(long assetId, String parseTaskId, boolean parsePartial, Status status, List<Item> items) { }
     record SearchContext(TaskView task, List<Window> windows, Map<String, float[]> vectors) {
         boolean empty() { return windows.isEmpty(); }
+
+        // 只消费已准备好的检索文本和向量，普通问答不触发分段。
+        List<SemanticSegmenter.Part> segment(int maxPartTokens, ToIntFunction<String> countTokens) {
+            if (empty()) return List.of();
+            if (task.durationMs() == null) throw new IllegalStateException("切分需要已保存的视频时长");
+            var inputs = windows.stream().map(window -> new SemanticSegmenter.Window(
+                    window.startMs(), vectors.get(window.key()), countTokens.applyAsInt(window.text()))).toList();
+            return new SemanticSegmenter(task.durationMs(), maxPartTokens).segment(inputs);
+        }
     }
     private record Window(long startMs, String key, String text, String asr, String ocr, List<Source> sources) { }
     private record ScoredWindow(Window window, double cosine, double asr, double ocr) {

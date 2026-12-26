@@ -16,7 +16,9 @@ import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.DependsOn;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
@@ -29,12 +31,22 @@ import org.springframework.transaction.support.TransactionTemplate;
 @ConditionalOnProperty(name = "app.upload.enabled", havingValue = "true")
 @DependsOn("uploadFlyway")
 public class ParseRepository {
+    public record ResultReady(long assetId, String taskId) { }
+
     private final ParseMapper mapper;
     private final TransactionTemplate transaction;
+    private final ApplicationEventPublisher events;
 
     public ParseRepository(ParseMapper mapper, PlatformTransactionManager transactionManager) {
+        this(mapper, transactionManager, ignored -> { });
+    }
+
+    @Autowired
+    public ParseRepository(ParseMapper mapper, PlatformTransactionManager transactionManager,
+                           ApplicationEventPublisher events) {
         this.mapper = mapper;
         this.transaction = new TransactionTemplate(transactionManager);
+        this.events = events;
     }
 
     public Task createOrFind(long assetId, String profile, String requestKey, Instant now) {
@@ -99,10 +111,11 @@ public class ParseRepository {
         requireText(token, 128, "执行令牌");
         if (lease.isNegative() || lease.isZero()) throw new IllegalArgumentException("执行租期必须大于零");
         return Objects.requireNonNull(transaction.execute(status -> {
-            if (lockTask(message.taskId()).isEmpty()) return Optional.empty();
+            Task task = lockTask(message.taskId()).orElse(null);
+            if (task == null) return Optional.empty();
             int changed = mapper.claim(message, token, now, now.plus(lease));
             if (changed == 0) return Optional.empty();
-            refreshTask(message.taskId(), now);
+            refreshTask(task, now);
             return findUnit(message);
         }));
     }
@@ -130,7 +143,8 @@ public class ParseRepository {
             throw new IllegalArgumentException("存在音轨时必须保存 ASR 分片");
         }
         return Boolean.TRUE.equals(transaction.execute(status -> {
-            if (lockTask(message.taskId()).isEmpty() || !owned(message, token)) return false;
+            Task task = lockTask(message.taskId()).orElse(null);
+            if (task == null || !owned(message, token)) return false;
             finishOwned(message, token, UnitStatus.SUCCEEDED, null, null, null, now);
             mapper.updateDuration(message.taskId(), durationMs);
             for (Input input : inputs) {
@@ -139,7 +153,7 @@ public class ParseRepository {
             if (!hasAudio) {
                 mapper.insertUnit(message.taskId(), new Input(Kind.ASR, 0, null, 0, durationMs), UnitStatus.SKIPPED, now);
             }
-            refreshTask(message.taskId(), now);
+            refreshTask(task, now);
             return true;
         }));
     }
@@ -147,9 +161,10 @@ public class ParseRepository {
     public boolean complete(WorkMessage message, String token, String text, Instant now) {
         if (message.kind() == Kind.PREPARE) throw new IllegalArgumentException("预处理必须同时保存分片");
         return Boolean.TRUE.equals(transaction.execute(status -> {
-            if (lockTask(message.taskId()).isEmpty() || !owned(message, token)) return false;
+            Task task = lockTask(message.taskId()).orElse(null);
+            if (task == null || !owned(message, token)) return false;
             finishOwned(message, token, UnitStatus.SUCCEEDED, text == null ? "" : text, null, null, now);
-            refreshTask(message.taskId(), now);
+            refreshTask(task, now);
             return true;
         }));
     }
@@ -158,7 +173,8 @@ public class ParseRepository {
                         boolean uncertain, int maxAttempts, Instant next, Instant now) {
         if (maxAttempts < 1) throw new IllegalArgumentException("重试次数必须大于零");
         return Boolean.TRUE.equals(transaction.execute(status -> {
-            if (lockTask(message.taskId()).isEmpty() || !owned(message, token)) return false;
+            Task task = lockTask(message.taskId()).orElse(null);
+            if (task == null || !owned(message, token)) return false;
             Unit unit = findUnit(message).orElseThrow();
             if (!uncertain && retryable && unit.attempts() < maxAttempts) {
                 requeue(unit, next, now, false);
@@ -167,14 +183,14 @@ public class ParseRepository {
                 finishOwned(message, token, uncertain ? UnitStatus.UNCERTAIN : UnitStatus.FAILED,
                         null, truncate(code, 64), truncate(errorMessage, 1000), now);
             }
-            refreshTask(message.taskId(), now);
+            refreshTask(task, now);
             return true;
         }));
     }
 
     public Task retry(String taskId, boolean confirmUncertain, Instant now) {
         return Objects.requireNonNull(transaction.execute(status -> {
-            lockTask(taskId).orElseThrow(() -> new NoSuchElementException("解析任务不存在"));
+            Task task = lockTask(taskId).orElseThrow(() -> new NoSuchElementException("解析任务不存在"));
             List<Unit> currentUnits = units(taskId);
             // 服务层读取状态后，另一请求可能已经重试并得到“不确定”结果。
             // 必须在本次重排所持的任务行锁内重新核对，不能让旧请求绕过重复计费确认。
@@ -191,7 +207,7 @@ public class ParseRepository {
                     requeue(unit, now, now, true);
                 }
             }
-            refreshTask(taskId, now);
+            refreshTask(task, now);
             return findTask(taskId).orElseThrow();
         }));
     }
@@ -226,7 +242,7 @@ public class ParseRepository {
                         }
                     }
                 }
-                if (changed > 0) refreshTask(taskId, now);
+                if (changed > 0) refreshTask(task, now);
                 return changed;
             });
             recovered += count == null ? 0 : count;
@@ -272,7 +288,8 @@ public class ParseRepository {
         mapper.republishQueued(work(unit), now);
     }
 
-    private void refreshTask(String taskId, Instant now) {
+    private void refreshTask(Task task, Instant now) {
+        String taskId = task.taskId();
         List<Unit> units = units(taskId);
         boolean running = units.stream().anyMatch(unit -> unit.status() == UnitStatus.RUNNING);
         boolean queued = units.stream().anyMatch(unit -> unit.status() == UnitStatus.QUEUED);
@@ -282,6 +299,12 @@ public class ParseRepository {
         TaskStatus taskStatus = running || (queued && prepared) ? TaskStatus.RUNNING
                 : queued ? TaskStatus.QUEUED : failed ? (recognized ? TaskStatus.PARTIAL : TaskStatus.FAILED) : TaskStatus.SUCCEEDED;
         mapper.updateTaskStatus(taskId, taskStatus, now);
+        // 在同一行锁下判断状态变化。重放或无变化的重试不重复触发，订阅方在事务提交后处理。
+        if (task.status() != taskStatus && (taskStatus == TaskStatus.SUCCEEDED || taskStatus == TaskStatus.PARTIAL)
+                && units.stream().anyMatch(unit -> unit.status() == UnitStatus.SUCCEEDED
+                        && unit.text() != null && !unit.text().isBlank())) {
+            events.publishEvent(new ResultReady(task.assetId(), taskId));
+        }
     }
 
     private static WorkMessage work(Unit unit) { return new WorkMessage(unit.taskId(), unit.kind(), unit.unitIndex(), unit.generation()); }

@@ -6,7 +6,14 @@ import java.util.Map;
 
 /** 约束百炼输出的形状，状态与结论的一致性、引用归属和原文匹配仍由 Java 校验。 */
 enum QaResponseFormat {
-    PLAN("video_plan", object(Map.of("questions", array(string(), 1, VideoAgentLoop.MAX_SUBQUESTIONS)))),
+    PLAN("video_plan", object(Map.of("questions", array(object(Map.of(
+            "question", string(), "type", Map.of("type", "string", "enum", PlannedTask.Type.values()),
+            "scope", Map.of("type", "string", "enum", PlannedTask.Scope.values()))), 1, VideoAgentLoop.MAX_SUBQUESTIONS)))),
+    CHAT("basic_chat", object(Map.of("message", string()))),
+    PART("part_notes", object(Map.of("title", string(), "summary", string(),
+            "items", array(object(Map.of("text", string(), "sourceId", string())), 0, 4)))),
+    SUMMARY("video_summary", synthesis()),
+    SUMMARY_REVIEW("summary_review", synthesis()),
     ANSWER("video_answer", answer(false)),
     REVIEW("video_review", answer(true));
 
@@ -25,10 +32,15 @@ enum QaResponseFormat {
         var citation = object(Map.of("id", string(), "quote", string()));
         var item = object(Map.of("text", string(), "citations", array(citation, 1, VideoQaService.MAX_CITATIONS)));
         var fields = new LinkedHashMap<String, Object>();
-        fields.put("status", Map.of("type", "string", "enum", VideoQaService.Status.values()));
+        fields.put("status", Map.of("type", "string", "enum", VideoQaService.Status.MODEL_VALUES));
         fields.put("items", array(item, 0, VideoQaService.MAX_ITEMS));
         if (review) fields.put("nextQuery", string());
         return object(fields);
+    }
+
+    private static Map<String, ?> synthesis() {
+        return object(Map.of("status", Map.of("type", "string", "enum", VideoQaService.Status.MODEL_VALUES),
+                "items", array(object(Map.of("text", string(), "refs", array(string(), 1, 3))), 0, 8)));
     }
 
     private static Map<String, ?> object(Map<String, ?> fields) {

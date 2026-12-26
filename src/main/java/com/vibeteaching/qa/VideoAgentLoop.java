@@ -1,18 +1,21 @@
 package com.vibeteaching.qa;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.vibeteaching.parsing.ParseException;
 import com.vibeteaching.parsing.ParseModels.TaskStatus;
 import com.vibeteaching.qa.VideoQaService.Answer;
 import com.vibeteaching.qa.VideoQaService.Item;
 import com.vibeteaching.qa.VideoQaService.SearchContext;
 import com.vibeteaching.qa.VideoQaService.Source;
 import com.vibeteaching.qa.VideoQaService.Status;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 
 @Service
@@ -21,50 +24,108 @@ public class VideoAgentLoop {
     static final int MAX_SUBQUESTIONS = 3;
     private final VideoQaService qa;
     private final QaModelClient model;
+    private final PartSummaryService summaries;
 
-    public VideoAgentLoop(VideoQaService qa, QaModelClient model) {
+    public VideoAgentLoop(VideoQaService qa, QaModelClient model, PartSummaryService summaries) {
         this.qa = qa;
         this.model = model;
+        this.summaries = summaries;
+    }
+
+    public Progress progress(long assetId) {
+        return summaries.progress(assetId);
     }
 
     public AgentAnswer ask(long assetId, String input) {
         String question = VideoQaService.validateQuestion(assetId, input);
         AgentTrace.event("question", Map.of("assetId", assetId, "questionLength", question.length()));
         AgentTrace.debugText("question", List.of(question));
-        SearchContext context = AgentTrace.step("prepare", () -> qa.prepare(assetId));
-        if (context.empty()) {
-            AgentTrace.plannedQuestions(List.of(question));
-            AgentTrace.event("noEvidence", Map.of("reason", "NO_USABLE_WINDOWS"));
-            AgentTrace.event("subquestionResult", Map.of("subquestionIndex", 1,
-                    "status", Status.INSUFFICIENT_EVIDENCE, "supplement", Supplement.NOT_NEEDED, "citationIds", List.of()));
-            return result(context, List.of(new SubAnswer(question, Status.INSUFFICIENT_EVIDENCE, Supplement.NOT_NEEDED, List.of())));
-        }
-
-        // 完成所有首轮审查后，只为仍有缺口的子问题补查一次。
-        List<Review> firstRound = new ArrayList<>();
-        List<String> questions = AgentTrace.step("planner", () -> {
-            List<String> planned = plan(model.plan(question));
+        var tasks = AgentTrace.step("planner", () -> {
+            var plan = PlannedTask.parse(model.plan(question));
+            List<String> planned = plan.stream().map(PlannedTask::question).toList();
             AgentTrace.plannedQuestions(planned);
-            AgentTrace.event("planned", Map.of("subquestionCount", planned.size()));
+            AgentTrace.event("planned", Map.of("subquestionCount", planned.size(),
+                    "routes", plan.stream().map(task -> task.type() + "/" + task.scope()).toList()));
             AgentTrace.debugText("subquestions", planned);
-            return planned;
+            return plan;
         });
-        for (String subquestion : questions) {
-            firstRound.add(AgentTrace.subquestion(firstRound.size() + 1, 1, () -> {
-                List<Source> sources = AgentTrace.step("retrieve", () -> qa.retrieve(context, subquestion, false));
-                return executeAndReview(context, question, subquestion, sources);
-            }));
+        boolean video = tasks.stream().anyMatch(task -> task.type() != PlannedTask.Type.CHAT);
+        SearchContext prepared = null;
+        RuntimeException preparationFailure = null;
+        if (video) {
+            try {
+                prepared = AgentTrace.step("prepare", () -> qa.prepare(assetId));
+            } catch (QaException | ParseException | DataAccessException failure) {
+                if (tasks.stream().noneMatch(task -> task.type() == PlannedTask.Type.CHAT)) throw failure;
+                preparationFailure = failure;
+            }
         }
+        SearchContext context = prepared;
+        if (context != null && context.empty()) AgentTrace.event("noEvidence", Map.of("reason", "NO_USABLE_WINDOWS"));
+        boolean mixed = tasks.stream().map(PlannedTask::type).distinct().count() > 1;
         List<SubAnswer> answers = new ArrayList<>();
-        for (Review first : firstRound) {
-            SubAnswer answer = first.answer().status() == Status.ANSWERED
-                    ? subAnswer(first, Supplement.NOT_NEEDED)
-                    : AgentTrace.subquestion(answers.size() + 1, 2, () -> supplement(context, question, first));
-            answers.add(answer);
-            AgentTrace.detail("subquestionResult", () -> Map.of("subquestionIndex", answers.size(),
+        Map<Integer, Review> pending = new LinkedHashMap<>();
+        PartSummaryService.Material material = null;
+        RuntimeException partFailure = null;
+        RuntimeException firstFailure = null;
+        for (var task : tasks) {
+            int index = answers.size() + 1;
+            try {
+                if (task.type() == PlannedTask.Type.CHAT) {
+                    answers.add(AgentTrace.subquestion(index, 1, () -> chat(task)));
+                } else if (preparationFailure != null) {
+                    throw preparationFailure;
+                } else if (context.empty()) {
+                    answers.add(new SubAnswer(task, Status.INSUFFICIENT_EVIDENCE, List.of(), "视频没有可用的识别原文"));
+                } else if (task.type() == PlannedTask.Type.VIDEO_SUMMARY) {
+                    if (partFailure != null) throw partFailure;
+                    if (material == null) {
+                        material = AgentTrace.subquestion(index, 1, () -> AgentTrace.step("partPreparation",
+                                () -> summaries.prepare(assetId, context.task().taskId(), context)));
+                    }
+                    var inputMaterial = material;
+                    var summary = AgentTrace.subquestion(index, 1, () -> summaries.summarize(task, inputMaterial));
+                    answers.add(new SubAnswer(task, summary.status(), summary.items(), summary.message()));
+                } else {
+                    Review first = AgentTrace.subquestion(index, 1, () -> {
+                        List<Source> sources = AgentTrace.step("retrieve", () -> qa.retrieve(context, task.question(), false));
+                        return executeAndReview(context, question, task.question(), sources);
+                    });
+                    answers.add(subAnswer(first, Supplement.NOT_NEEDED));
+                    if (first.answer().status() != Status.ANSWERED) pending.put(index, first);
+                }
+            } catch (QaException | ParseException | DataAccessException failure) {
+                if (!mixed) throw failure;
+                if (firstFailure == null) firstFailure = failure;
+                // 本次请求不重试失败的共享准备步骤，其他意图仍可独立执行。
+                if (task.type() == PlannedTask.Type.VIDEO_SUMMARY && material == null) partFailure = failure;
+                String message = failure instanceof DataAccessException
+                        ? "暂时无法读取或保存检索数据，请稍后再试" : failure.getMessage();
+                answers.add(new SubAnswer(task, Status.FAILED, List.of(), message));
+            }
+        }
+        if (firstFailure != null && answers.stream().allMatch(a -> a.status() == Status.FAILED)) throw firstFailure;
+        // 完成所有首轮审查后，只为具体问答补查一次，按任务原顺序回填。
+        pending.forEach((index, first) -> answers.set(index - 1,
+                AgentTrace.subquestion(index, 2, () -> supplement(context, question, first))));
+        for (int i = 0; i < answers.size(); i++) {
+            int index = i + 1;
+            SubAnswer answer = answers.get(i);
+            AgentTrace.detail("subquestionResult", () -> Map.of("subquestionIndex", index, "type", answer.type(),
                     "status", answer.status(), "supplement", answer.supplement(), "citationIds", citationIds(answer.items())));
         }
-        return result(context, List.copyOf(answers));
+        return new AgentAnswer(assetId, context == null ? null : context.task().taskId(),
+                context != null && context.task().status() == TaskStatus.PARTIAL, List.copyOf(answers), AgentTrace.summary());
+    }
+
+    private SubAnswer chat(PlannedTask task) {
+        String reply = AgentTrace.step("chat", () -> switch (task.scope()) {
+            case TIME -> "当前服务器时间为 " + ZonedDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss VV"));
+            case MODEL -> "当前问答配置使用的模型是 " + model.modelName() + "。";
+            case NONE -> model.basicChat(task.question());
+            default -> throw QaException.invalidModelOutput();
+        });
+        return new SubAnswer(task, Status.ANSWERED, List.of(), reply);
     }
 
     private Review executeAndReview(SearchContext context, String originalQuestion, String question, List<Source> sources) {
@@ -104,31 +165,20 @@ public class VideoAgentLoop {
         }
     }
 
-    private static List<String> plan(JsonNode reply) {
-        JsonNode questions = reply == null ? null : reply.path("questions");
-        if (questions == null || !questions.isArray() || questions.isEmpty() || questions.size() > MAX_SUBQUESTIONS) {
-            throw QaException.invalidModelOutput();
-        }
-        var distinct = new LinkedHashSet<String>();
-        for (JsonNode question : questions) {
-            if (!question.isTextual() || question.textValue().isBlank()
-                    || question.textValue().length() > VideoQaService.MAX_QUESTION_LENGTH
-                    || !distinct.add(question.textValue().strip())) throw QaException.invalidModelOutput();
-        }
-        return List.copyOf(distinct);
-    }
-
     private static SubAnswer subAnswer(Review review, Supplement supplement) {
-        return new SubAnswer(review.question(), review.answer().status(), supplement, review.answer().items());
-    }
-
-    private static AgentAnswer result(SearchContext context, List<SubAnswer> answers) {
-        var task = context.task();
-        return new AgentAnswer(task.assetId(), task.taskId(), task.status() == TaskStatus.PARTIAL, answers, AgentTrace.summary());
+        return new SubAnswer(review.question(), review.answer().status(), supplement, review.answer().items(),
+                PlannedTask.Type.VIDEO_QA, null, null);
     }
 
     enum Supplement { NOT_NEEDED, COMPLETED, FAILED }
-    public record SubAnswer(String question, Status status, Supplement supplement, List<Item> items) { }
+    public record Progress(String status, int completed, int total) { }
+    public record SubAnswer(String question, Status status, Supplement supplement, List<Item> items,
+                            PlannedTask.Type type, PlannedTask.Scope scope, String message) {
+        SubAnswer(PlannedTask task, Status status, List<Item> items, String message) {
+            this(task.question(), status, Supplement.NOT_NEEDED, items, task.type(),
+                    task.type() == PlannedTask.Type.VIDEO_SUMMARY ? task.scope() : null, message);
+        }
+    }
     public record AgentAnswer(long assetId, String parseTaskId, boolean parsePartial, List<SubAnswer> subquestions,
                               AgentDiagnostics.Summary diagnostics) { }
     private record Review(String question, List<Source> sources, Answer answer, String nextQuery) { }

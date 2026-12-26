@@ -48,11 +48,14 @@ function harness(t) {
   const jumps = [];
   const panel = createQaPanel((...args) => jumps.push(args));
   panel.open(asset);
-  return { result: els.get('qa-result'), notice: els.get('qa-notice'), jumps, panel,
+  const ask = question => {
+    els.get('qa-question').value = question;
+    return els.get('qa-form').listeners.submit({ preventDefault() {} });
+  };
+  return { result: els.get('qa-result'), notice: els.get('qa-notice'), jumps, panel, els, ask,
     submit: async (body, status = 200) => {
       globalThis.fetch = async () => ({ ok: status < 400, headers: new Headers({ 'X-Trace-Id': traceId }), json: async () => body });
-      els.get('qa-question').value = '字段叫什么？';
-      await els.get('qa-form').listeners.submit({ preventDefault() {} });
+      await ask('字段叫什么？');
     } };
 }
 
@@ -113,4 +116,102 @@ test('没有用量的请求显示未知，首轮已回答时不显示重排名�
   assert.match(allText(page.result), /未知/);
   assert.match(allText(page.result), /未执行/);
   assert.doesNotMatch(allText(page.result), /补证失败/);
+});
+
+test('聊天不要求解析结果，基础交流和专题总结无视频问答排名，混合回答按序展示并保留跳转', async t => {
+  const page = harness(t);
+  const body = fixture();
+  const chat = { type: 'CHAT', question: '你好', status: 'ANSWERED', supplement: 'NOT_NEEDED',
+    message: '你好，<script>仅按文本显示</script>', items: [] };
+  const chatDetail = { index: 1, finalStatus: 'ANSWERED', supplement: 'NOT_NEEDED', evidence: [] };
+  await page.submit({ assetId: 14, parseTaskId: null, subquestions: [chat],
+    diagnostics: { ...body.diagnostics, subquestions: [chatDetail], windowCount: null } });
+  assert.match(allText(page.result), /基础交流/);
+  assert.match(allText(page.result), /<script>仅按文本显示/);
+  assert.doesNotMatch(allText(page.result), /证据不足|最终回答没有引用|首轮加权|加权前十/);
+
+  const question = { ...body.subquestions[0], type: 'VIDEO_QA' };
+  const summary = { ...question, type: 'VIDEO_SUMMARY', scope: 'TOPIC', question: '总结字段校验',
+    message: '未覆盖 05:00–06:00。', status: 'PARTIAL', supplement: 'NOT_NEEDED' };
+  body.subquestions = [chat, summary, question];
+  body.diagnostics.subquestions = [chatDetail, { ...chatDetail, index: 2, finalStatus: 'PARTIAL' },
+    { ...body.diagnostics.subquestions[0], index: 3 }];
+  await page.submit(body);
+  const groups = page.result.children.slice(0, 3);
+  assert.deepEqual(groups.map(group => find(group, 'qa-route').textContent), ['基础交流', '专题总结', '视频问答']);
+  assert.match(allText(groups[1]), /未覆盖 05:00–06:00/);
+  assert.doesNotMatch(allText(groups[1]), /已回答|已识别内容中证据不足/);
+  find(groups[1], 'qa-jump').listeners.click();
+  assert.deepEqual(page.jumps, [[asset, 240000]]);
+  assert.match(allText(page.result), /首轮加权/);
+});
+
+test('等待总结时展示当前视频的分段进度，进度查询失败不影响最终回答，完成后停止查询', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const page = harness(t);
+  let answer, checks = 0, questions = 0;
+  globalThis.fetch = async (url, options) => {
+    if (options.method === 'POST') {
+      questions++;
+      return new Promise(resolve => { answer = resolve; });
+    }
+    checks++;
+    if (checks === 1) throw new Error('查询暂时失败');
+    return Response.json({ status: 'RUNNING', completed: 2, total: 5 });
+  };
+  const pending = page.ask('总结全片');
+  await page.ask('重复提交');
+  assert.equal(questions, 1);
+  for (let step = 0; step < 2; step++) {
+    t.mock.timers.tick(2500);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(page.els.get('qa-progress').hidden, false);
+  assert.match(page.els.get('qa-progress-label').textContent, /2 \/ 5/);
+  assert.equal(page.els.get('qa-progress-bar').value, 2);
+  const body = fixture();
+  Object.assign(body.subquestions[0], { type: 'VIDEO_SUMMARY', scope: 'GLOBAL', supplement: 'NOT_NEEDED' });
+  answer(Response.json(body));
+  await pending;
+  assert.equal(page.els.get('qa-progress').hidden, true);
+  assert.match(allText(page.result), /全片总结/);
+  assert.doesNotMatch(allText(page.result), /查询暂时失败|首轮加权|最终回答没有引用/);
+  t.mock.timers.tick(9000);
+  assert.equal(checks, 2);
+});
+
+test('总结准备失败时展示服务端提示，无引用的空总结不能显示已回答', async t => {
+  const page = harness(t);
+  const summary = { type: 'VIDEO_SUMMARY', scope: 'GLOBAL', question: '总结视频', status: 'FAILED',
+    supplement: 'NOT_NEEDED', items: [], message: '分段摘要准备失败，请稍后重试。' };
+  await page.submit({ assetId: 14, subquestions: [summary, { type: 'CHAT', question: '你好',
+    supplement: 'NOT_NEEDED', status: 'ANSWERED', items: [], message: '你好，有什么可以帮你？' }] });
+  assert.match(allText(page.result), /分段摘要准备失败/);
+  assert.match(allText(page.result), /执行失败/);
+  assert.match(allText(page.result), /有什么可以帮你/);
+  assert.doesNotMatch(allText(page.result), /证据不足/);
+  await page.submit({ assetId: 14, subquestions: [{ ...summary, status: 'ANSWERED', message: null }] });
+  assert.match(page.notice.textContent, /无法识别/);
+  assert.equal(allText(page.result), '');
+});
+
+test('切换视频时取消问答和在途进度查询，迟到的结果不能覆盖新视频', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const page = harness(t);
+  const requests = [];
+  globalThis.fetch = (url, { signal }) => new Promise(resolve => requests.push({ url, signal, resolve }));
+  const pending = page.ask('总结');
+  t.mock.timers.tick(2500);
+  assert.deepEqual(requests.map(r => r.url), ['/api/videos/14/ask/agent', '/api/videos/14/summary-progress']);
+  page.panel.open({ assetId: 15, originalName: '其他视频' });
+  assert.ok(requests.every(r => r.signal.aborted));
+  requests[1].resolve(Response.json({ status: 'RUNNING', completed: 4, total: 5 }));
+  requests[0].resolve(Response.json(fixture()));
+  await pending;
+  assert.equal(page.els.get('qa-progress').hidden, true);
+  assert.equal(page.els.get('qa-submit').disabled, false);
+  assert.equal(allText(page.result), '');
+  assert.equal(page.notice.textContent, '');
+  t.mock.timers.tick(9000);
+  assert.equal(requests.length, 2);
 });
