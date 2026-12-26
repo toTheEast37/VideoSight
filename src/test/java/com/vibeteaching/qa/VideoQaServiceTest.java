@@ -50,6 +50,24 @@ class VideoQaServiceTest {
     }
 
     @Test
+    void segmentsPreparedWindowsWithoutEmbeddingRepeatedTextAgainOrFillingMissingMinutes() {
+        TaskView task = new TaskView("test", 1, "profile", TaskStatus.PARTIAL, 135000L,
+                Instant.EPOCH, Instant.EPOCH, false, List.of(
+                new UnitView(Kind.OCR, 0, UnitStatus.SUCCEEDED, 1, 5000, 5000, " 重复内容 ", null, null),
+                new UnitView(Kind.ASR, 1, UnitStatus.FAILED, 1, 60000, 120000, null, null, null),
+                new UnitView(Kind.ASR, 2, UnitStatus.SUCCEEDED, 1, 120000, 135000, "重复内容", null, null)));
+        var model = new LocalModel();
+        var context = service(task, new VideoVectorMapper() {
+            @Override public List<VectorRow> find(long assetId, List<String> keys) { return List.of(); }
+            @Override public void save(long assetId, String key, String embeddingJson) { }
+        }, model).prepare(1);
+        assertThat(context.segment(100, text -> 7)).containsExactly(
+                new SemanticSegmenter.Part(0, 1, 0, 60000, 7),
+                new SemanticSegmenter.Part(1, 2, 120000, 135000, 7));
+        assertThat(model.embedded).containsExactly(List.of("重复内容"));
+    }
+
+    @Test
     void savesOnlyThisAssetsVectorsAndReusesThemAfterReopeningMapper() throws Exception {
         String database = "jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1";
         var source = new DriverManagerDataSource(database, "sa", "");

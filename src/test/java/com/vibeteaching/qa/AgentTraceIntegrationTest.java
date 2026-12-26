@@ -42,6 +42,7 @@ import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 
 class AgentTraceIntegrationTest {
@@ -237,11 +238,12 @@ class AgentTraceIntegrationTest {
     }
 
     @Test
-    void summarizesEmptyEvidenceWithoutAnyModelCalls() throws Exception {
+    void routesBeforeDetectingEmptyEvidenceWithoutEmbeddingOrAnswerCalls() throws Exception {
         MvcResult result = ask(mvc(Mode.EMPTY, false), QUESTION);
         assertThat(result.getResponse().getStatus()).isEqualTo(200);
         var summary = responseJson(result).path("diagnostics");
-        assertThat(summary.path("modelCallCount").asInt()).isZero();
+        assertThat(summary.path("modelCallCount").asInt()).isOne();
+        assertThat(summary.at("/modelTimings/0/node").asText()).isEqualTo("model.plan");
         assertThat(summary.path("windowCount").asInt()).isZero();
         assertThat(summary.path("noEvidence").asBoolean()).isTrue();
         assertThat(summary.path("subquestions").get(0).path("finalStatus").asText()).isEqualTo("INSUFFICIENT_EVIDENCE");
@@ -283,7 +285,53 @@ class AgentTraceIntegrationTest {
                 .findFirst().orElseThrow(() -> new AssertionError("缺少追踪事件 " + node + "/" + event));
     }
 
-    private enum Mode { SUCCESS, TIMEOUT, FIRST_TIMEOUT, BAD_QUOTE, DIRECT, EMPTY }
+    @Test
+    void chatSkipsVideoPreparationAndInvalidRoutesAreRejectedBeforeReadingAssets() throws Exception {
+        var chat = responseJson(ask(mvc(Mode.CHAT, false), "你是什么模型？"));
+        assertThat(chat.at("/subquestions/0/message").asText()).contains("answer");
+        assertThat(chat.at("/subquestions/0/items").isEmpty()).isTrue();
+        assertThat(chat.at("/diagnostics/modelCallCount").asInt()).isOne();
+        assertThat(chat.path("parseTaskId").isNull()).isTrue();
+        var invalid = ask(mvc(Mode.INVALID_ROUTE, false), "总结");
+        assertThat(invalid.getResponse().getStatus()).isEqualTo(502);
+        assertThat(responseJson(invalid).path("code").asText()).isEqualTo("QA_INVALID_MODEL_RESPONSE");
+    }
+
+    @Test
+    void returnsMixedRoutesInOrderAndOnlyRetrievesWindowsForSpecificQuestion() throws Exception {
+        var formats = new ArrayList<JsonNode>();
+        var mvc = mvc(Mode.MIXED, false, "qwen4-max", formats);
+        var response = ask(mvc, "告诉我模型名，总结交接回单，再回答" + QUESTION);
+        assertThat(response.getResponse().getStatus()).isEqualTo(200);
+        var answers = responseJson(response).path("subquestions");
+        assertThat(answers).extracting(a -> a.path("type").asText())
+                .containsExactly("CHAT", "VIDEO_SUMMARY", "VIDEO_QA");
+        assertThat(answers.at("/1/scope").asText()).isEqualTo("TOPIC");
+        assertThat(answers.at("/1/items/0/citations/0/id").asText()).isEqualTo("ASR-4");
+        assertThat(answers.at("/1/items/0/citations/0/startMs").asLong()).isEqualTo(240_000);
+        assertThat(answers.at("/2/items/0/citations/0/id").asText()).isEqualTo("ASR-0");
+        assertThat(formats).extracting(format -> format.at("/json_schema/name").asText())
+                .containsExactly("video_plan", "part_notes", "video_summary", "summary_review", "video_answer", "video_review");
+        var progress = mvc.perform(get("/api/videos/14/summary-progress")).andReturn();
+        assertThat(responseJson(progress).path("status").asText()).isEqualTo("READY");
+    }
+
+    @Test
+    void partFailurePreservesChatAndDoesNotBlockTheNextWindowQuestion() throws Exception {
+        var mvc = mvc(Mode.MIXED_BAD_PART, false, "qwen4-max", new ArrayList<>());
+        var response = ask(mvc, "告诉我模型名，总结交接回单，再回答" + QUESTION);
+        assertThat(response.getResponse().getStatus()).isEqualTo(200);
+        var body = responseJson(response);
+        assertThat(body.path("subquestions")).extracting(a -> a.path("status").asText())
+                .containsExactly("ANSWERED", "FAILED", "ANSWERED");
+        assertThat(body.at("/subquestions/1/items").isEmpty()).isTrue();
+        assertThat(body.at("/subquestions/1/message").asText()).contains("无法校验");
+        assertThat(body.at("/subquestions/2/items/0/citations/0/id").asText()).isEqualTo("ASR-0");
+        assertThat(body.at("/diagnostics/subquestions/1/finalStatus").asText()).isEqualTo("FAILED");
+        assertThat(body.at("/diagnostics/failures/0/errorCode").asText()).isEqualTo("QA_INVALID_MODEL_RESPONSE");
+    }
+
+    private enum Mode { SUCCESS, TIMEOUT, FIRST_TIMEOUT, BAD_QUOTE, DIRECT, EMPTY, CHAT, INVALID_ROUTE, MIXED, MIXED_BAD_PART }
 
     private static MockMvc mvc(Mode mode, boolean includeText) {
         return mvc(mode, includeText, "answer", new ArrayList<>());
@@ -301,6 +349,7 @@ class AgentTraceIntegrationTest {
         }
         var parsing = new ParseService(null, null, null, null) {
             @Override public TaskView byAsset(long assetId) {
+                if (mode == Mode.CHAT || mode == Mode.INVALID_ROUTE) throw new AssertionError("不应读取解析结果");
                 return new TaskView("fixture-parse", assetId, "fixture", TaskStatus.SUCCEEDED, 300_000L,
                         Instant.EPOCH, Instant.EPOCH, false, units);
             }
@@ -310,7 +359,12 @@ class AgentTraceIntegrationTest {
             @Override public void save(long assetId, String key, String value) { }
         };
         var service = new VideoQaService(parsing, storage, model, properties, JSON);
-        var beans = new StaticListableBeanFactory(Map.of("service", service, "loop", new VideoAgentLoop(service, model)));
+        var parts = new PartStore(null) {
+            @Override String find(long assetId, String taskId, String key) { return null; }
+            @Override void save(long assetId, String taskId, String key, long start, long end, String json) { }
+        };
+        var summaries = new PartSummaryService(service, model, parts, JSON);
+        var beans = new StaticListableBeanFactory(Map.of("service", service, "loop", new VideoAgentLoop(service, model, summaries)));
         return MockMvcBuilders.standaloneSetup(new VideoQaController(beans.getBeanProvider(VideoQaService.class),
                 beans.getBeanProvider(VideoAgentLoop.class))).addFilters(new AgentTraceFilter(3, 4, includeText)).build();
     }
@@ -324,9 +378,26 @@ class AgentTraceIntegrationTest {
             formats.add(payload.path("response_format"));
             JsonNode input = JSON.readTree(payload.path("messages").get(1).path("content").asText());
             Object output;
-            if (!input.has("evidence")) {
-                output = Map.of("questions", mode == Mode.FIRST_TIMEOUT
-                        ? List.of(QUESTION, "后续还需要核对哪些内容？") : List.of(QUESTION));
+            if (mode == Mode.CHAT || mode == Mode.INVALID_ROUTE) {
+                output = Map.of("questions", List.of(Map.of("type", "CHAT", "question", "你是什么模型？",
+                        "scope", mode == Mode.CHAT ? "MODEL" : "GLOBAL")));
+            } else if (mode == Mode.MIXED || mode == Mode.MIXED_BAD_PART) {
+                output = switch (payload.at("/response_format/json_schema/name").asText()) {
+                    case "video_plan" -> Map.of("questions", List.of(
+                            Map.of("question", "模型名", "type", "CHAT", "scope", "MODEL"),
+                            Map.of("question", "总结交接回单", "type", "VIDEO_SUMMARY", "scope", "TOPIC"),
+                            Map.of("question", QUESTION, "type", "VIDEO_QA", "scope", "NONE")));
+                    case "part_notes" -> Map.of("title", "交接", "summary", TARGET, "items",
+                            List.of(Map.of("text", TARGET, "sourceId", mode == Mode.MIXED ? "ASR-4" : "ASR-999")));
+                    case "video_summary", "summary_review" -> Map.of("status", "ANSWERED", "items",
+                            List.of(Map.of("text", TARGET, "refs", List.of("P1.1"))));
+                    default -> answer("ASR-0", "蓝盒归档");
+                };
+            } else if (!input.has("evidence")) {
+                var questions = mode == Mode.FIRST_TIMEOUT
+                        ? List.of(QUESTION, "后续还需要核对哪些内容？") : List.of(QUESTION);
+                output = Map.of("questions", questions.stream().map(q ->
+                        Map.of("type", "VIDEO_QA", "question", q, "scope", "NONE")).toList());
             } else if (mode == Mode.FIRST_TIMEOUT) {
                 throw new java.io.InterruptedIOException("timeout");
             } else if (input.has("draft") && mode == Mode.BAD_QUOTE) {

@@ -66,7 +66,7 @@ class VideoAgentLoopTest {
         String originalQuestion = subquestion + "请给出字段原名。";
         var model = new ScriptedModel(false) {
             @Override public JsonNode plan(String question) {
-                return JSON.valueToTree(Map.of("questions", List.of(subquestion)));
+                return videoPlan(subquestion);
             }
 
             @Override public JsonNode answer(String question, List<Source> sources) {
@@ -122,7 +122,12 @@ class VideoAgentLoopTest {
             @Override public List<VectorRow> find(long assetId, List<String> keys) { return List.of(); }
             @Override public void save(long assetId, String key, String embeddingJson) { }
         };
-        return new VideoAgentLoop(new VideoQaService(parsing, storage, model, CONFIG, JSON), model);
+        return new VideoAgentLoop(new VideoQaService(parsing, storage, model, CONFIG, JSON), model, null);
+    }
+
+    private static JsonNode videoPlan(String... questions) {
+        return JSON.valueToTree(Map.of("questions", List.of(questions).stream().map(question ->
+                Map.of("question", question, "scope", "NONE", "type", "VIDEO_QA")).toList()));
     }
 
     private static UnitView unit(int index, String text) {
@@ -158,7 +163,7 @@ class VideoAgentLoopTest {
         }
 
         @Override public JsonNode plan(String question) {
-            return JSON.valueToTree(Map.of("questions", List.of("领取", "回写", "发布")));
+            return videoPlan("领取", "回写", "发布");
         }
 
         @Override public JsonNode answer(String question, List<Source> sources) {
