@@ -31,6 +31,8 @@ import okio.Buffer;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.slf4j.MDC;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.boot.WebApplicationType;
@@ -54,6 +56,8 @@ class AgentTraceIntegrationTest {
     private static final String SECRET = "sk-private-fixture";
     private static final String TARGET = "星桥校验号";
     private static final String NEXT_QUERY = "交接回单";
+    private static final String LONG_QUOTE = "Q".repeat(801);
+    private static final String LONG_STATEMENT = "T".repeat(1501);
     private static final Path LOG = Path.of("target/trace-acceptance/agent-trace.jsonl");
     private static ConfigurableApplicationContext loggingContext;
 
@@ -176,6 +180,27 @@ class AgentTraceIntegrationTest {
         assertThat(response.path("diagnostics").path("subquestions").get(0).path("question").asText()).isEqualTo(QUESTION);
         assertThat(response.path("diagnostics").path("subquestions").get(0).path("finalStatus").isNull()).isTrue();
         saveSample("bad-quote", response);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "LONG_REVIEW_QUOTE, validateReview, items[0].citations[0].quote, TOO_LONG, 801, 800",
+            "LONG_DRAFT_TEXT, validateDraft, items[0].text, TOO_LONG, 1501, 1500",
+            "BLANK_DRAFT_TEXT, validateDraft, items[0].text, BLANK, 1, 1500"
+    })
+    void tracesRejectedTextByFieldAndLengthWithoutLoggingItsContent(
+            Mode mode, String stage, String field, String issue, int actualLength, int limit) throws Exception {
+        var result = ask(mvc(mode, false, "qwen4-max", new ArrayList<>()), QUESTION);
+        assertThat(result.getResponse().getStatus()).isEqualTo(502);
+        assertThat(responseJson(result).path("code").asText()).isEqualTo("QA_INVALID_MODEL_RESPONSE");
+        var entries = readTrace(result);
+        var rejection = find(entries, stage, "validationRejected");
+        assertThat(rejection.path("reason").asText()).isEqualTo("INVALID_TEXT");
+        assertThat(rejection.path("field").asText()).isEqualTo(field);
+        assertThat(rejection.path("issue").asText()).isEqualTo(issue);
+        assertThat(rejection.path("actualLength").asInt()).isEqualTo(actualLength);
+        assertThat(rejection.path("limit").asInt()).isEqualTo(limit);
+        assertThat(entries.toString()).doesNotContain(QUESTION, LONG_QUOTE.substring(0, 16), LONG_STATEMENT.substring(0, 16));
     }
 
     @Test
@@ -331,7 +356,10 @@ class AgentTraceIntegrationTest {
         assertThat(body.at("/diagnostics/failures/0/errorCode").asText()).isEqualTo("QA_INVALID_MODEL_RESPONSE");
     }
 
-    private enum Mode { SUCCESS, TIMEOUT, FIRST_TIMEOUT, BAD_QUOTE, DIRECT, EMPTY, CHAT, INVALID_ROUTE, MIXED, MIXED_BAD_PART }
+    private enum Mode {
+        SUCCESS, TIMEOUT, FIRST_TIMEOUT, BAD_QUOTE, LONG_REVIEW_QUOTE, LONG_DRAFT_TEXT, BLANK_DRAFT_TEXT,
+        DIRECT, EMPTY, CHAT, INVALID_ROUTE, MIXED, MIXED_BAD_PART
+    }
 
     private static MockMvc mvc(Mode mode, boolean includeText) {
         return mvc(mode, includeText, "answer", new ArrayList<>());
@@ -345,6 +373,7 @@ class AgentTraceIntegrationTest {
         List<UnitView> units = new ArrayList<>();
         for (int i = 0; i < (mode == Mode.EMPTY ? 0 : 5); i++) {
             String text = i == 4 ? "交接回单记录的字段是星桥校验号" : QUESTION + (i < 3 ? NEXT_QUERY : "");
+            if (i == 0 && mode == Mode.LONG_REVIEW_QUOTE) text += LONG_QUOTE;
             units.add(new UnitView(Kind.ASR, i, UnitStatus.SUCCEEDED, 1, i * 60_000L, (i + 1) * 60_000L, text, null, null));
         }
         var parsing = new ParseService(null, null, null, null) {
@@ -402,7 +431,14 @@ class AgentTraceIntegrationTest {
                 throw new java.io.InterruptedIOException("timeout");
             } else if (input.has("draft") && mode == Mode.BAD_QUOTE) {
                 output = answer("ASR-0", "杜撰引文");
-            } else if (mode == Mode.DIRECT) {
+            } else if (mode == Mode.LONG_REVIEW_QUOTE && input.has("draft")) {
+                output = Map.of("status", "ANSWERED", "items", List.of(Map.of("text", "蓝盒归档",
+                        "citations", List.of(Map.of("id", "ASR-0", "quote", LONG_QUOTE)))), "nextQuery", "");
+            } else if (mode == Mode.LONG_DRAFT_TEXT || mode == Mode.BLANK_DRAFT_TEXT) {
+                output = Map.of("status", "ANSWERED", "items", List.of(Map.of(
+                        "text", mode == Mode.LONG_DRAFT_TEXT ? LONG_STATEMENT : " ",
+                        "citations", List.of(Map.of("id", "ASR-0", "quote", "蓝盒归档")))));
+            } else if (mode == Mode.DIRECT || mode == Mode.LONG_REVIEW_QUOTE) {
                 output = answer("ASR-0", "蓝盒归档");
             } else if (input.path("evidence").toString().contains(TARGET)) {
                 output = answer("ASR-4", TARGET);

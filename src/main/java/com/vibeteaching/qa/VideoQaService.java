@@ -39,6 +39,8 @@ public class VideoQaService {
     public static final int MAX_QUESTION_LENGTH = 500;
     static final int MAX_ITEMS = 6;
     static final int MAX_CITATIONS = 3;
+    static final int MAX_STATEMENT_CHARS = 1500;
+    static final int MAX_QUOTE_CHARS = 800;
     private static final long WINDOW_MS = SemanticSegmenter.MINUTE;
     private static final int TOP_WINDOWS = 3;
     private static final int RERANK_CANDIDATES = 10;
@@ -297,7 +299,8 @@ public class VideoQaService {
         Map<String, Source> byId = candidates.stream().collect(Collectors.toMap(Source::id, source -> source));
         List<Item> validated = new ArrayList<>();
         for (JsonNode item : items) {
-            String statement = text(item.path("text"), 1000);
+            String itemPath = "items[" + validated.size() + "]";
+            String statement = text(item.path("text"), MAX_STATEMENT_CHARS, itemPath + ".text");
             JsonNode references = item.path("citations");
             if (!references.isArray() || references.isEmpty() || references.size() > MAX_CITATIONS) {
                 throw invalidEvidence("INVALID_CITATION_COUNT");
@@ -305,7 +308,8 @@ public class VideoQaService {
             List<Source> citations = new ArrayList<>();
             for (JsonNode reference : references) {
                 Source source = byId.get(reference.path("id").asText());
-                String quote = text(reference.path("quote"), 400);
+                String quote = text(reference.path("quote"), MAX_QUOTE_CHARS,
+                        itemPath + ".citations[" + citations.size() + "].quote");
                 if (source == null) throw invalidEvidence("UNKNOWN_SOURCE_ID");
                 if (!source.text().contains(quote)) throw invalidEvidence("QUOTE_NOT_IN_SOURCE");
                 citations.add(new Source(source.id(), source.kind(), source.startMs(), source.endMs(), quote));
@@ -321,10 +325,24 @@ public class VideoQaService {
     }
 
     static String text(JsonNode node, int limit) {
-        if (!node.isTextual() || node.textValue().isBlank() || node.textValue().length() > limit) {
-            throw invalidEvidence("INVALID_TEXT");
+        return text(node, limit, null);
+    }
+
+    private static String text(JsonNode node, int limit, String field) {
+        String value = node.textValue();
+        if (value == null || value.isBlank() || value.length() > limit) {
+            if (field == null) throw invalidEvidence("INVALID_TEXT");
+            // 字段路径只由程序生成，日志不包含模型正文或引文。
+            String issue;
+            if (node.isMissingNode()) issue = "MISSING";
+            else if (value == null) issue = "NOT_STRING";
+            else if (value.isBlank()) issue = "BLANK";
+            else issue = "TOO_LONG";
+            AgentTrace.event("validationRejected", Map.of("reason", "INVALID_TEXT", "field", field,
+                    "issue", issue, "actualLength", value == null ? -1 : value.length(), "limit", limit));
+            throw QaException.invalidModelOutput();
         }
-        return node.textValue().strip();
+        return value.strip();
     }
 
     private static Answer result(TaskView task, Status status, List<Item> items) {

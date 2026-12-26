@@ -100,6 +100,27 @@ class VideoQaServiceTest {
     }
 
     @Test
+    void keepsLongStatementsAndChecksTheEntireEnglishQuoteIncludingItsLastCharacter() {
+        var task = task(1, TaskStatus.SUCCEEDED, List.of());
+        String statement = "Explain the heap invariant. ".repeat(60).substring(0, 1500);
+        String quote = "The parent is larger than either child. ".repeat(21).substring(0, 799) + ".";
+        var source = new VideoQaService.Source("ASR-0", Kind.ASR, 0, 9000, "Before " + quote + " After");
+        JsonNode response = json.valueToTree(Map.of("status", "ANSWERED", "items", List.of(Map.of(
+                "text", statement, "citations", List.of(Map.of("id", source.id(), "quote", quote))))));
+
+        var result = VideoQaService.validateAnswer(task, List.of(source), response);
+        var item = result.items().get(0);
+        assertThat(item.text()).isEqualTo(statement);
+        assertThat(item.citations()).containsExactly(
+                new VideoQaService.Source("ASR-0", Kind.ASR, 0, 9000, quote));
+
+        var different = new VideoQaService.Source("ASR-0", Kind.ASR, 0, 9000, quote.substring(0, 799) + "?");
+        assertThatThrownBy(() -> VideoQaService.validateAnswer(task, List.of(different), response))
+                .isInstanceOfSatisfying(QaException.class, error ->
+                        assertThat(error.code()).isEqualTo("QA_INVALID_MODEL_RESPONSE"));
+    }
+
+    @Test
     void rejectsFabricatedQuotesAndKeepsInsufficientEvidenceExplicit() throws Exception {
         TaskView task = task(1, TaskStatus.PARTIAL, List.of());
         var source = new VideoQaService.Source("OCR-0", Kind.OCR, 7500, 7500, OCR);
