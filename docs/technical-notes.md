@@ -269,6 +269,35 @@ MySQL DDL 可能隐式提交，不能把整个 V3 当作失败后自动完整回
 
 ## 召回对照实验
 
+### 邻窗候选回放
+
+[NeighborRecallExperiment](../src/test/java/com/vibeteaching/qa/NeighborRecallExperiment.java) 位于测试源码目录。在 IDE 的运行配置里将一个本地 UTF-8 JSON 文件路径作为程序参数，运行该类的 `main`。每个文件只放一条视频的窗口和首轮排名。下面是八分钟的合成示例。
+
+```json
+{
+  "durationMs": 480000,
+  "windows": [
+    {"startMs": 0,      "vector": [1, 0], "tokens": 500},
+    {"startMs": 60000,  "vector": [1, 0], "tokens": 500},
+    {"startMs": 120000, "vector": [1, 0], "tokens": 500},
+    {"startMs": 180000, "vector": [1, 0], "tokens": 500},
+    {"startMs": 240000, "vector": [0, 1], "tokens": 500},
+    {"startMs": 300000, "vector": [0, 1], "tokens": 500},
+    {"startMs": 360000, "vector": [0, 1], "tokens": 500},
+    {"startMs": 420000, "vector": [0, 1], "tokens": 500}
+  ],
+  "rankings": [[180000, 0, 360000, 300000, 420000, 60000]]
+}
+```
+
+`windows` 按分钟起点递增排列，向量同维且非零。`tokens` 沿用切分器的字段名，本实验按检索文本的 UTF-8 字节长度估算，单段上限 32,000。每行 `rankings` 对应一个子问，按原加权排名填入互不重复的窗口起点毫秒值，一行的长度即该子问的候选预算。缺失或重复的候选起点会触发参数错误。
+
+标准输出中的 `parts` 为语义分段，`results` 按子问顺序返回原排名 `original`、普通邻窗 `plain` 和同段邻窗 `samePart`。保留原前三，依序优先加入前后一分钟的有效邻窗，去重后按原排名补满。普通组允许跨段扩展，同段组的跨段候选只能由原排名补入。两组都只看相差恰好一分钟的窗口。
+
+示例在 04:00 切段。按起点分钟数读输出，普通组为 `[3, 0, 6, 2, 4, 1]`，同段组为 `[3, 0, 6, 2, 1, 5]`。第 3 分钟的后一窗跨越边界，因此同段组将这个位置留给其他邻窗。回放过程只生成候选，后续的模型打分和时间标注评测见[验证记录](tasks.md)。
+
+### 固定样例的检索与重排
+
 使用独立的 Node.js 脚本直调百炼 OpenAI 兼容 Embedding API，固定模型为 `qwen3.7-text-embedding-flash`，使用默认 1024 维密集向量。脚本读取 `scripts/fixtures/retrieval-course.json` 中的模拟 ASR 原文、按时刻标记的 OCR、人工小标题、摘要、关键词和问题，完整向量与逐题检索结果分别写入忽略的 `work/retrieval-experiment/vectors.json` 和 `results.json`。外部调用失败时停止并返回错误，已有缓存用输入文本与模型的摘要校验后才能回放。
 
 | 实验 | 固定条件 | 变化项 |
