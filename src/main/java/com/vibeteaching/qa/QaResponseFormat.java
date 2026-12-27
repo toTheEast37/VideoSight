@@ -10,6 +10,7 @@ enum QaResponseFormat {
             "question", string(), "type", Map.of("type", "string", "enum", PlannedTask.Type.values()),
             "scope", Map.of("type", "string", "enum", PlannedTask.Scope.values()))), 1, VideoAgentLoop.MAX_SUBQUESTIONS)))),
     CHAT("basic_chat", object(Map.of("message", string()))),
+    GENERAL_EXPLANATION("general_explanation", object(Map.of("message", string()))),
     PART("part_notes", object(Map.of("title", string(), "summary", string(),
             "items", array(object(Map.of("text", string(), "sourceId", string())), 0, 4)))),
     SUMMARY("video_summary", synthesis()),
@@ -34,7 +35,12 @@ enum QaResponseFormat {
         var fields = new LinkedHashMap<String, Object>();
         fields.put("status", Map.of("type", "string", "enum", VideoQaService.Status.MODEL_VALUES));
         fields.put("items", array(item, 0, VideoQaService.MAX_ITEMS));
-        if (review) fields.put("nextQuery", string());
+        if (review) {
+            fields.put("checks", array(object(Map.of("requirement", string(),
+                    "itemNumber", Map.of("type", "integer"), "priorGap", Map.of("type", "integer"))),
+                    1, EvidenceReview.MAX_CHECKS));
+            fields.put("nextQuery", string());
+        }
         return object(fields);
     }
 

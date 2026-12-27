@@ -5,6 +5,7 @@ import com.vibeteaching.parsing.ParseException;
 import com.vibeteaching.parsing.ParseModels.TaskStatus;
 import com.vibeteaching.qa.VideoQaService.Answer;
 import com.vibeteaching.qa.VideoQaService.Item;
+import com.vibeteaching.qa.VideoQaService.Retrieval;
 import com.vibeteaching.qa.VideoQaService.SearchContext;
 import com.vibeteaching.qa.VideoQaService.Source;
 import com.vibeteaching.qa.VideoQaService.Status;
@@ -34,6 +35,12 @@ public class VideoAgentLoop {
 
     public Progress progress(long assetId) {
         return summaries.progress(assetId);
+    }
+
+    public GeneralExplanation explain(String input) {
+        String question = VideoQaService.validateQuestionText(input);
+        return new GeneralExplanation("GENERAL_KNOWLEDGE",
+                AgentTrace.step("generalExplanation", () -> model.generalExplanation(question)));
     }
 
     public AgentAnswer ask(long assetId, String input) {
@@ -88,8 +95,9 @@ public class VideoAgentLoop {
                     answers.add(new SubAnswer(task, summary.status(), summary.items(), summary.message()));
                 } else {
                     Review first = AgentTrace.subquestion(index, 1, () -> {
-                        List<Source> sources = AgentTrace.step("retrieve", () -> qa.retrieve(context, task.question(), false));
-                        return executeAndReview(context, question, task.question(), sources);
+                        List<Source> sources = AgentTrace.step("retrieve",
+                                () -> qa.retrieve(context, task.question(), Retrieval.FIRST_ROUND));
+                        return executeAndReview(context, question, task.question(), sources, List.of());
                     });
                     answers.add(subAnswer(first, Supplement.NOT_NEEDED));
                     if (first.answer().status() != Status.ANSWERED) pending.put(index, first);
@@ -128,22 +136,23 @@ public class VideoAgentLoop {
         return new SubAnswer(task, Status.ANSWERED, List.of(), reply);
     }
 
-    private Review executeAndReview(SearchContext context, String originalQuestion, String question, List<Source> sources) {
+    private Review executeAndReview(SearchContext context, String originalQuestion, String question,
+                                    List<Source> sources, List<String> previousGaps) {
         AgentTrace.detail("executorInput", () -> Map.of("sourceIds", sources.stream().map(Source::id).toList()));
         JsonNode rawDraft = AgentTrace.step("executor", () -> model.answer(question, sources));
         Answer draft = AgentTrace.step("validateDraft", () -> VideoQaService.validateAnswer(context.task(), sources, rawDraft));
         AgentTrace.detail("draft", () -> Map.of("status", draft.status(), "citationIds", citationIds(draft.items())));
         AgentTrace.debugText("draftStatements", () -> draft.items().stream().map(Item::text).toList());
-        JsonNode verdict = AgentTrace.step("critic", () -> model.review(originalQuestion, question, draft, sources));
-        Answer reviewed = AgentTrace.step("validateReview", () -> VideoQaService.validateAnswer(context.task(), sources, verdict));
-        String nextQuery = verdict.path("nextQuery").isTextual() ? verdict.path("nextQuery").textValue().strip() : "";
-        boolean fallback = nextQuery.isBlank() || nextQuery.length() > VideoQaService.MAX_QUESTION_LENGTH;
-        if (fallback) nextQuery = question;
+        JsonNode verdict = AgentTrace.step("critic",
+                () -> model.review(originalQuestion, question, draft, sources, previousGaps));
+        var reviewed = AgentTrace.step("validateReview",
+                () -> EvidenceReview.validate(context.task(), sources, verdict, question, previousGaps));
         AgentTrace.detail("reviewed", () -> Map.of("draftStatus", draft.status(), "reviewStatus", reviewed.status(),
-                "citationIds", citationIds(reviewed.items()), "usedOriginalSubquestion", fallback));
+                "citationIds", citationIds(reviewed.items()), "gapCount", reviewed.gaps().size(),
+                "usedOriginalSubquestion", question.equals(reviewed.nextQuery())));
         AgentTrace.debugText("reviewedStatements", () -> reviewed.items().stream().map(Item::text).toList());
-        if (reviewed.status() != Status.ANSWERED) AgentTrace.debugText("nextQuery", List.of(nextQuery));
-        return new Review(question, sources, reviewed, nextQuery);
+        if (!reviewed.nextQuery().isEmpty()) AgentTrace.debugText("nextQuery", List.of(reviewed.nextQuery()));
+        return new Review(question, sources, reviewed);
     }
 
     private static List<String> citationIds(List<Item> items) {
@@ -152,11 +161,13 @@ public class VideoAgentLoop {
 
     private SubAnswer supplement(SearchContext context, String originalQuestion, Review first) {
         try {
-            List<Source> additional = AgentTrace.step("retrieve", () -> qa.retrieve(context, first.nextQuery(), true));
+            List<Source> additional = AgentTrace.step("retrieve",
+                    () -> qa.retrieve(context, first.answer().nextQuery(), Retrieval.SUPPLEMENT));
             var combined = new LinkedHashMap<String, Source>();
             additional.forEach(source -> combined.put(source.id(), source));
             first.sources().forEach(source -> combined.putIfAbsent(source.id(), source));
-            Review verified = executeAndReview(context, originalQuestion, first.question(), List.copyOf(combined.values()));
+            Review verified = executeAndReview(context, originalQuestion, first.question(),
+                    List.copyOf(combined.values()), first.answer().gaps());
             return subAnswer(verified, Supplement.COMPLETED);
         } catch (QaException failure) {
             AgentTrace.event("fallback", Map.of("errorCode", failure.code(), "returnedFirstRound", true));
@@ -167,19 +178,21 @@ public class VideoAgentLoop {
 
     private static SubAnswer subAnswer(Review review, Supplement supplement) {
         return new SubAnswer(review.question(), review.answer().status(), supplement, review.answer().items(),
-                PlannedTask.Type.VIDEO_QA, null, null);
+                PlannedTask.Type.VIDEO_QA, null, null, review.answer().gaps().isEmpty()
+                        ? null : String.join("、", review.answer().gaps()));
     }
 
     enum Supplement { NOT_NEEDED, COMPLETED, FAILED }
+    public record GeneralExplanation(String source, String message) { }
     public record Progress(String status, int completed, int total) { }
     public record SubAnswer(String question, Status status, Supplement supplement, List<Item> items,
-                            PlannedTask.Type type, PlannedTask.Scope scope, String message) {
+                            PlannedTask.Type type, PlannedTask.Scope scope, String message, String missingEvidence) {
         SubAnswer(PlannedTask task, Status status, List<Item> items, String message) {
             this(task.question(), status, Supplement.NOT_NEEDED, items, task.type(),
-                    task.type() == PlannedTask.Type.VIDEO_SUMMARY ? task.scope() : null, message);
+                    task.type() == PlannedTask.Type.VIDEO_SUMMARY ? task.scope() : null, message, null);
         }
     }
     public record AgentAnswer(long assetId, String parseTaskId, boolean parsePartial, List<SubAnswer> subquestions,
                               AgentDiagnostics.Summary diagnostics) { }
-    private record Review(String question, List<Source> sources, Answer answer, String nextQuery) { }
+    private record Review(String question, List<Source> sources, EvidenceReview answer) { }
 }

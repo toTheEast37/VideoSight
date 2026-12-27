@@ -16,7 +16,7 @@ import org.springframework.web.util.UrlPathHelper;
 
 @Component
 public class AgentTraceFilter extends OncePerRequestFilter {
-    private static final Pattern AGENT_PATH = Pattern.compile("/api/videos/[^/]+/ask/agent");
+    private static final Pattern AGENT_PATH = Pattern.compile("/api/(?:videos/[^/]+/ask/agent|qa/general-explanation)");
     private final DefaultIdentifierGenerator ids;
     private final boolean includeText;
 

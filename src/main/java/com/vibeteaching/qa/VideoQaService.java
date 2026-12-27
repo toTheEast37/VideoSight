@@ -75,14 +75,19 @@ public class VideoQaService {
         String question = validateQuestion(assetId, input);
         SearchContext context = prepare(assetId);
         if (context.empty()) return result(context.task(), Status.INSUFFICIENT_EVIDENCE, List.of());
-        List<Source> sources = retrieve(context, question, false);
+        List<Source> sources = retrieve(context, question, Retrieval.SINGLE_TURN);
         return validateAnswer(context.task(), sources, model.answer(question, sources));
     }
 
     static String validateQuestion(long assetId, String input) {
+        if (assetId <= 0) throw new QaException(HttpStatus.BAD_REQUEST, "INVALID_QA_REQUEST", "请选择视频");
+        return validateQuestionText(input);
+    }
+
+    static String validateQuestionText(String input) {
         String question = input == null ? "" : input.strip();
-        if (assetId <= 0 || question.isBlank() || question.length() > MAX_QUESTION_LENGTH) {
-            throw new QaException(HttpStatus.BAD_REQUEST, "INVALID_QA_REQUEST", "请选择视频并输入 1 至 500 字符的问题");
+        if (question.isBlank() || question.length() > MAX_QUESTION_LENGTH) {
+            throw new QaException(HttpStatus.BAD_REQUEST, "INVALID_QA_REQUEST", "请输入 1 至 500 字符的问题");
         }
         return question;
     }
@@ -113,7 +118,9 @@ public class VideoQaService {
         return new SearchContext(task, windows, vectors);
     }
 
-    List<Source> retrieve(SearchContext context, String question, boolean rerank) {
+    enum Retrieval { SINGLE_TURN, FIRST_ROUND, SUPPLEMENT }
+
+    List<Source> retrieve(SearchContext context, String question, Retrieval mode) {
         float[] queryVector = model.embed(List.of(question)).get(0);
         QueryTerms terms = queryTerms(question);
         List<ScoredWindow> ranking = context.windows().stream()
@@ -122,13 +129,24 @@ public class VideoQaService {
                 .sorted(Comparator.comparingDouble(ScoredWindow::score).reversed()
                         .thenComparingLong(item -> item.window().startMs()))
                 .limit(RERANK_CANDIDATES).toList();
+        boolean rerank = mode != Retrieval.SINGLE_TURN;
         List<Window> selected = ranking.stream().limit(rerank ? RERANK_CANDIDATES : TOP_WINDOWS)
                 .map(ScoredWindow::window).toList();
         AgentTrace.detail("weightedRanking", () -> Map.of("candidates", ranking.stream().map(ScoredWindow::fields).toList(),
                 "selectedStartMs", selected.stream().map(Window::startMs).toList(), "forRerank", rerank));
         if (!rerank) return selected.stream().flatMap(window -> window.sources().stream()).toList();
-        List<Integer> reordered = AgentTrace.step("rerank",
-                () -> model.rerank(question, selected.stream().map(Window::text).toList()));
+        List<Integer> reordered;
+        try {
+            reordered = AgentTrace.step("rerank",
+                    () -> model.rerank(question, selected.stream().map(Window::text).toList()));
+        } catch (QaException failure) {
+            if (mode != Retrieval.FIRST_ROUND) throw failure;
+            // 只对首轮重排本身降级，直接复用已算出的排名。补查失败由 Agent 保留首轮结论。
+            var fallback = selected.stream().limit(TOP_WINDOWS).toList();
+            AgentTrace.detail("firstRerankFallback", () -> Map.of("errorCode", failure.code(),
+                    "selectedStartMs", fallback.stream().map(Window::startMs).toList()));
+            return fallback.stream().flatMap(window -> window.sources().stream()).toList();
+        }
         List<Window> winners = reordered.stream().limit(TOP_WINDOWS).map(selected::get).toList();
         AgentTrace.detail("reranked", () -> Map.of("orderedInputIndices", reordered,
                 "selectedStartMs", winners.stream().map(Window::startMs).toList()));
