@@ -346,7 +346,7 @@ public class VideoQaService {
         return text(node, limit, null);
     }
 
-    private static String text(JsonNode node, int limit, String field) {
+    static String text(JsonNode node, int limit, String field) {
         String value = node.textValue();
         if (value == null || value.isBlank() || value.length() > limit) {
             if (field == null) throw invalidEvidence("INVALID_TEXT");
