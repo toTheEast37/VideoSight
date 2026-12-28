@@ -2,6 +2,7 @@ package com.vibeteaching.qa;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.vibeteaching.parsing.ParseModels.Kind;
 import com.vibeteaching.parsing.ParseModels.TaskStatus;
 import com.vibeteaching.parsing.ParseModels.UnitStatus;
@@ -79,10 +80,11 @@ class AgentTraceIntegrationTest {
         assertThat(result.getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8)).contains(TARGET);
         var first = find(entries, "retrieve", "weightedRanking");
         assertThat(first.path("candidates").get(4).path("startMs").asLong()).isEqualTo(240_000);
-        assertThat(first.path("selectedStartMs").toString()).doesNotContain("240000");
-        var reordered = find(entries, "retrieve", "reranked");
-        assertThat(reordered.path("round").asInt()).isEqualTo(2);
-        assertThat(reordered.path("selectedStartMs").get(0).asLong()).isEqualTo(240_000);
+        assertThat(first.path("selectedStartMs").get(4).asLong()).isEqualTo(240_000);
+        var reordered = entries.stream().filter(row -> "reranked".equals(row.path("event").asText())).toList();
+        assertThat(reordered).extracting(row -> row.path("round").asInt()).containsExactly(1, 2);
+        assertThat(reordered.get(0).path("selectedStartMs").toString()).doesNotContain("240000");
+        assertThat(reordered.get(1).path("selectedStartMs").get(0).asLong()).isEqualTo(240_000);
         assertThat(find(entries, "request", "subquestionResult").path("citationIds").toString()).contains("ASR-4");
         assertThat(find(entries, "model.plan", "modelUsage").path("total_tokens").asInt()).isEqualTo(17);
         assertThat(find(entries, "model.plan", "started").path("parentSpanId"))
@@ -93,7 +95,7 @@ class AgentTraceIntegrationTest {
         JsonNode response = responseJson(result);
         JsonNode summary = response.path("diagnostics");
         assertThat(summary.path("traceId").asText()).isEqualTo(id(result));
-        assertThat(summary.path("modelCallCount").asInt()).isEqualTo(9);
+        assertThat(summary.path("modelCallCount").asInt()).isEqualTo(10);
         assertThat(summary.path("usageReportedCalls").asInt()).isEqualTo(5);
         assertThat(summary.path("reportedTokens").asLong()).isEqualTo(85);
         long modelMs = entries.stream().filter(r -> r.path("node").asText().startsWith("model.")
@@ -103,8 +105,11 @@ class AgentTraceIntegrationTest {
         var question = summary.path("subquestions").get(0);
         assertThat(question.path("firstStatus").asText()).isEqualTo("INSUFFICIENT_EVIDENCE");
         assertThat(question.path("finalStatus").asText()).isEqualTo("ANSWERED");
+        assertThat(question.path("firstRerankCompleted").asBoolean()).isTrue();
+        assertThat(question.path("rerankCompleted").asBoolean()).isTrue();
         var evidence = question.path("evidence").get(0);
         assertThat(evidence.path("firstRank").asInt()).isEqualTo(5);
+        assertThat(evidence.path("firstRerankRank").asInt()).isEqualTo(4);
         assertThat(evidence.path("firstSelected").asBoolean()).isFalse();
         assertThat(evidence.path("supplementRank").asInt()).isEqualTo(4);
         assertThat(evidence.path("rerankRank").asInt()).isEqualTo(1);
@@ -162,9 +167,31 @@ class AgentTraceIntegrationTest {
         assertThat(summary.path("failures").size()).isEqualTo(1);
         assertThat(summary.path("failures").get(0).path("node").asText()).isEqualTo("model.rerank");
         assertThat(summary.path("failures").get(0).path("errorCode").asText()).isEqualTo("QA_MODEL_TIMEOUT");
+        assertThat(summary.at("/failures/0/round").asInt()).isEqualTo(2);
+        assertThat(summary.at("/subquestions/0/firstRerankCompleted").asBoolean()).isTrue();
+        assertThat(summary.at("/subquestions/0/rerankCompleted").asBoolean()).isFalse();
         assertThat(summary.path("subquestions").get(0).path("supplement").asText()).isEqualTo("FAILED");
         assertThat(summary.toString()).doesNotContain(SECRET, NEXT_QUERY);
         saveSample("timeout", response);
+    }
+
+    @Test
+    void firstRerankTimeoutReturnsWeightedEvidenceWithoutReportingSupplementFailure() throws Exception {
+        var result = ask(mvc(Mode.FIRST_RERANK_TIMEOUT, false), QUESTION);
+        assertThat(result.getResponse().getStatus()).isEqualTo(200);
+        var summary = responseJson(result).path("diagnostics");
+        assertThat(summary.path("failures").size()).isOne();
+        assertThat(summary.at("/failures/0/round").asInt()).isOne();
+        assertThat(summary.at("/failures/0/errorCode").asText()).isEqualTo("QA_MODEL_TIMEOUT");
+        var question = summary.path("subquestions").get(0);
+        assertThat(question.path("firstRerankFallback").asBoolean()).isTrue();
+        assertThat(question.path("firstRerankCompleted").asBoolean()).isFalse();
+        assertThat(question.path("supplement").asText()).isEqualTo("NOT_NEEDED");
+        assertThat(question.at("/evidence/0/firstRank").asInt()).isOne();
+        assertThat(question.at("/evidence/0/firstSelected").asBoolean()).isTrue();
+        assertThat(question.at("/evidence/0/firstRerankRank").isNull()).isTrue();
+        var fallback = find(readTrace(result), "retrieve", "firstRerankFallback");
+        assertThat(JSON.convertValue(fallback.path("selectedStartMs"), long[].class)).containsExactly(0, 60_000, 120_000);
     }
 
     @Test
@@ -237,7 +264,7 @@ class AgentTraceIntegrationTest {
         assertThat(formats.get(0).at("/json_schema/schema/properties/questions/type").asText()).isEqualTo("array");
         assertThat(formats.get(1).at("/json_schema/schema/properties").has("nextQuery")).isFalse();
         var required = formats.get(2).at("/json_schema/schema/required");
-        assertThat(JSON.convertValue(required, String[].class)).contains("nextQuery");
+        assertThat(JSON.convertValue(required, String[].class)).contains("nextQuery", "checks");
 
         formats.clear();
         var legacy = ask(mvc(Mode.DIRECT, false, "qwen-flash", formats), QUESTION);
@@ -251,12 +278,17 @@ class AgentTraceIntegrationTest {
         assertThat(result.getResponse().getStatus()).isEqualTo(200);
         var response = responseJson(result);
         var summary = response.path("diagnostics");
-        assertThat(summary.path("modelCallCount").asInt()).isEqualTo(5);
+        assertThat(summary.path("modelCallCount").asInt()).isEqualTo(6);
         assertThat(summary.path("usageReportedCalls").asInt()).isZero();
         assertThat(summary.path("reportedTokens").isNull()).isTrue();
         var question = summary.path("subquestions").get(0);
         assertThat(question.path("firstStatus").asText()).isEqualTo("ANSWERED");
         assertThat(question.path("supplement").asText()).isEqualTo("NOT_NEEDED");
+        assertThat(question.path("firstRerankCompleted").asBoolean()).isTrue();
+        assertThat(question.path("firstRerankFallback").asBoolean()).isFalse();
+        assertThat(question.path("rerankCompleted").asBoolean()).isFalse();
+        assertThat(question.at("/evidence/0/firstRank").asInt()).isEqualTo(5);
+        assertThat(question.at("/evidence/0/firstRerankRank").asInt()).isOne();
         assertThat(question.path("evidence").get(0).path("firstSelected").asBoolean()).isTrue();
         assertThat(question.path("evidence").get(0).path("rerankRank").isNull()).isTrue();
         saveSample("direct", response);
@@ -272,6 +304,28 @@ class AgentTraceIntegrationTest {
         assertThat(summary.path("windowCount").asInt()).isZero();
         assertThat(summary.path("noEvidence").asBoolean()).isTrue();
         assertThat(summary.path("subquestions").get(0).path("finalStatus").asText()).isEqualTo("INSUFFICIENT_EVIDENCE");
+    }
+
+    @Test
+    void separateExplanationUsesOnlyTheQuestionAndDoesNotIssueVideoCitations() throws Exception {
+        var formats = new ArrayList<JsonNode>();
+        var mvc = mvc(Mode.GENERAL, false, "qwen4-max", formats);
+        var endpoint = "/api/qa/general-explanation";
+        var invalid = mvc.perform(post(endpoint).contentType("application/json")
+                .content("{\"question\":\" \"}")).andReturn();
+        assertThat(invalid.getResponse().getStatus()).isEqualTo(400);
+        assertThat(formats).isEmpty();
+
+        var result = mvc.perform(post(endpoint).contentType("application/json")
+                .content(JSON.writeValueAsBytes(Map.of("question", QUESTION)))).andReturn();
+        assertThat(result.getResponse().getStatus()).isEqualTo(200);
+        assertThat(responseJson(result)).isEqualTo(JSON.valueToTree(Map.of(
+                "source", "GENERAL_KNOWLEDGE", "message", "仅解释一般原理")));
+        assertThat(formats).hasSize(1);
+        assertThat(formats.get(0).at("/json_schema/name").asText()).isEqualTo("general_explanation");
+        var trace = readTrace(result);
+        assertThat(find(trace, "model.general_explanation", "modelUsage").path("total_tokens").asInt()).isEqualTo(17);
+        assertThat(trace.toString()).doesNotContain(QUESTION, SECRET, "仅解释一般原理");
     }
 
     private static JsonNode responseJson(MvcResult result) throws IOException {
@@ -357,8 +411,8 @@ class AgentTraceIntegrationTest {
     }
 
     private enum Mode {
-        SUCCESS, TIMEOUT, FIRST_TIMEOUT, BAD_QUOTE, LONG_REVIEW_QUOTE, LONG_DRAFT_TEXT, BLANK_DRAFT_TEXT,
-        DIRECT, EMPTY, CHAT, INVALID_ROUTE, MIXED, MIXED_BAD_PART
+        SUCCESS, TIMEOUT, FIRST_RERANK_TIMEOUT, FIRST_TIMEOUT, BAD_QUOTE, LONG_REVIEW_QUOTE, LONG_DRAFT_TEXT, BLANK_DRAFT_TEXT,
+        DIRECT, EMPTY, CHAT, INVALID_ROUTE, MIXED, MIXED_BAD_PART, GENERAL
     }
 
     private static MockMvc mvc(Mode mode, boolean includeText) {
@@ -378,7 +432,9 @@ class AgentTraceIntegrationTest {
         }
         var parsing = new ParseService(null, null, null, null) {
             @Override public TaskView byAsset(long assetId) {
-                if (mode == Mode.CHAT || mode == Mode.INVALID_ROUTE) throw new AssertionError("不应读取解析结果");
+                if (mode == Mode.CHAT || mode == Mode.INVALID_ROUTE || mode == Mode.GENERAL) {
+                    throw new AssertionError("不应读取解析结果");
+                }
                 return new TaskView("fixture-parse", assetId, "fixture", TaskStatus.SUCCEEDED, 300_000L,
                         Instant.EPOCH, Instant.EPOCH, false, units);
             }
@@ -407,7 +463,11 @@ class AgentTraceIntegrationTest {
             formats.add(payload.path("response_format"));
             JsonNode input = JSON.readTree(payload.path("messages").get(1).path("content").asText());
             Object output;
-            if (mode == Mode.CHAT || mode == Mode.INVALID_ROUTE) {
+            if (mode == Mode.GENERAL) {
+                assertThat(input.size()).isOne();
+                assertThat(input.path("question").asText()).isEqualTo(QUESTION);
+                output = Map.of("message", "仅解释一般原理");
+            } else if (mode == Mode.CHAT || mode == Mode.INVALID_ROUTE) {
                 output = Map.of("questions", List.of(Map.of("type", "CHAT", "question", "你是什么模型？",
                         "scope", mode == Mode.CHAT ? "MODEL" : "GLOBAL")));
             } else if (mode == Mode.MIXED || mode == Mode.MIXED_BAD_PART) {
@@ -438,23 +498,35 @@ class AgentTraceIntegrationTest {
                 output = Map.of("status", "ANSWERED", "items", List.of(Map.of(
                         "text", mode == Mode.LONG_DRAFT_TEXT ? LONG_STATEMENT : " ",
                         "citations", List.of(Map.of("id", "ASR-0", "quote", "蓝盒归档")))));
-            } else if (mode == Mode.DIRECT || mode == Mode.LONG_REVIEW_QUOTE) {
+            } else if (mode == Mode.FIRST_RERANK_TIMEOUT || mode == Mode.LONG_REVIEW_QUOTE) {
                 output = answer("ASR-0", "蓝盒归档");
             } else if (input.path("evidence").toString().contains(TARGET)) {
                 output = answer("ASR-4", TARGET);
             } else {
                 output = Map.of("status", "INSUFFICIENT_EVIDENCE", "items", List.of(), "nextQuery", NEXT_QUERY);
             }
+            if (input.has("draft") && input.has("evidence")) {
+                ObjectNode review = JSON.valueToTree(output);
+                if (!review.has("nextQuery")) review.put("nextQuery", "");
+                review.putArray("checks").addObject().put("requirement", "字段原名")
+                        .put("itemNumber", "ANSWERED".equals(review.path("status").asText()) ? 1 : 0)
+                        .put("priorGap", input.path("previousGaps").isEmpty() ? 0 : 1);
+                output = review;
+            }
             var choices = List.of(Map.of("finish_reason", "stop", "message",
                     Map.of("content", JSON.writeValueAsString(output))));
             reply = mode == Mode.DIRECT ? Map.of("choices", choices)
                     : Map.of("choices", choices, "usage", Map.of("total_tokens", 17));
         } else if (payload.has("parameters")) {
-            if (mode == Mode.TIMEOUT) throw new SocketTimeoutException("fixture");
+            boolean first = QUESTION.equals(payload.at("/input/query").asText());
+            if (first ? mode == Mode.FIRST_RERANK_TIMEOUT : mode == Mode.TIMEOUT) throw new SocketTimeoutException("fixture");
             var scores = new ArrayList<Map<String, Object>>();
             JsonNode docs = payload.path("input").path("documents");
             for (int i = 0; i < docs.size(); i++) {
-                scores.add(Map.of("index", i, "relevance_score", docs.get(i).asText().contains(TARGET) ? 1.0 : 0.1));
+                // 普通场景让目标窗首轮从第五升至第四，补证时升至第一。直接命中场景首轮即排第一。
+                double score = i < 3 ? 0.8 : 0.1;
+                if (docs.get(i).asText().contains(TARGET)) score = first && mode != Mode.DIRECT ? 0.5 : 1.0;
+                scores.add(Map.of("index", i, "relevance_score", score));
             }
             reply = Map.of("output", Map.of("results", scores));
         } else {

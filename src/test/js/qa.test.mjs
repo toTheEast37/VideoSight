@@ -146,6 +146,84 @@ test('聊天不要求解析结果，基础交流和专题总结无视频问答�
   assert.match(allText(page.result), /首轮加权/);
 });
 
+test('部分回答按需仅发送子问题，通用解释独立标注并保留视频引用与状态', async t => {
+  const page = harness(t);
+  const body = fixture();
+  const question = '字段校验失败怎么办？';
+  Object.assign(body.subquestions[0], { type: 'VIDEO_QA', question, status: 'PARTIAL',
+    missingEvidence: '校验失败时的 <重试> 条件' });
+  const requests = [];
+  globalThis.fetch = async (url, options) => {
+    requests.push({ url, options });
+    return Response.json(requests.length === 1 ? body : { source: 'GENERAL_KNOWLEDGE', message: '先核对输入。' });
+  };
+  await page.ask('请总结，并解释字段校验。');
+  assert.equal(requests.length, 1);
+  assert.match(allText(page.result), /待核实内容\n校验失败时的 <重试> 条件/);
+  const button = find(page.result, 'qa-explain');
+  await Promise.all([button.listeners.click(), button.listeners.click()]);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].url, '/api/qa/general-explanation');
+  assert.equal(requests[1].options.method, 'POST');
+  assert.deepEqual(JSON.parse(requests[1].options.body), { question });
+  const section = find(page.result, 'qa-general');
+  assert.match(allText(section), /以下内容由 AI 根据通用知识生成，未依据视频内容。\n先核对输入。/);
+  assert.equal(find(section, 'qa-jump'), undefined);
+  assert.equal(find(page.result, 'qa-status-badge').textContent, '部分回答');
+  assert.match(allText(find(page.result, 'qa-item')), /星桥校验号/);
+  find(page.result, 'qa-jump').listeners.click();
+  assert.deepEqual(page.jumps, [[asset, 240000]]);
+});
+
+test('通用解释的来源或正文无效、请求失败时允许重试，不改变证据不足状态', async t => {
+  const page = harness(t);
+  const task = { type: 'VIDEO_QA', question: '什么是 LRU？', items: [],
+    status: 'INSUFFICIENT_EVIDENCE', supplement: 'COMPLETED' };
+  await page.submit({ assetId: 14, subquestions: [task, { ...task, supplement: 'FAILED' },
+    { ...task, type: 'VIDEO_SUMMARY', scope: 'TOPIC' }] });
+  const [group, failed, summary] = page.result.children;
+  assert.equal(find(failed, 'qa-explain'), undefined);
+  assert.equal(find(summary, 'qa-explain'), undefined);
+  const button = find(group, 'qa-explain');
+  for (const response of [Response.json({ source: 'VIDEO', message: '错误来源' }),
+    Response.json({ source: 'GENERAL_KNOWLEDGE', message: '  ' }), new Response(null, { status: 503 })]) {
+    globalThis.fetch = async () => response;
+    await button.listeners.click();
+    assert.equal(button.disabled, false);
+    assert.match(allText(group), /暂时无法生成解释/);
+    assert.doesNotMatch(allText(group), /错误来源|以下内容/);
+  }
+  globalThis.fetch = async () => Response.json({ source: 'GENERAL_KNOWLEDGE', message: '最近最少使用。' });
+  await button.listeners.click();
+  assert.match(allText(group), /最近最少使用/);
+  assert.equal(find(group, 'qa-status-badge').textContent, '证据不足');
+  assert.equal(find(group, 'qa-item'), undefined);
+});
+
+test('新提问、关闭和切换视频均取消通用解释，忽略迟到的结果', async t => {
+  const page = harness(t);
+  const task = { type: 'VIDEO_QA', question: '什么是 LRU？', items: [],
+    status: 'INSUFFICIENT_EVIDENCE', supplement: 'COMPLETED' };
+  for (const reset of [() => page.submit(fixture()), () => page.els.get('qa-close').listeners.click(),
+    () => page.panel.open({ assetId: 15, originalName: '另一节课' })]) {
+    page.panel.open(asset);
+    await page.submit({ assetId: 14, subquestions: [task] });
+    const previous = find(page.result, 'qa-general');
+    let finish, signal;
+    globalThis.fetch = (url, options) => new Promise(resolve => {
+      finish = resolve;
+      signal = options.signal;
+    });
+    const pending = find(previous, 'qa-explain').listeners.click();
+    await reset();
+    assert.equal(signal.aborted, true);
+    finish(Response.json({ source: 'GENERAL_KNOWLEDGE', message: '旧解释' }));
+    await pending;
+    assert.doesNotMatch(allText(previous), /旧解释/);
+    assert.doesNotMatch(allText(page.result), /旧解释/);
+  }
+});
+
 test('等待总结时展示当前视频的分段进度，进度查询失败不影响最终回答，完成后停止查询', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const page = harness(t);
@@ -214,4 +292,41 @@ test('切换视频时取消问答和在途进度查询，迟到的结果不能�
   assert.equal(page.notice.textContent, '');
   t.mock.timers.tick(9000);
   assert.equal(requests.length, 2);
+});
+
+test('首轮和补查分别展示引用窗口的重排名次及首轮实际入选状态', async t => {
+  const page = harness(t);
+  const body = fixture();
+  const q = body.diagnostics.subquestions[0];
+  Object.assign(q, { firstRerankCompleted: true, firstRerankFallback: false });
+  q.evidence[0].firstRerankRank = 4;
+  await page.submit(body);
+  const text = allText(find(page.result, 'qa-rank-row'));
+  assert.match(text, /首轮加权\s+#5\s+首轮重排\s+#4 · 未入选/);
+  assert.match(text, /补查加权\s+#4\s+补查重排 #1/);
+
+  body.subquestions[0].supplement = 'NOT_NEEDED';
+  Object.assign(q, { firstStatus: 'ANSWERED', supplement: 'NOT_NEEDED', supplementRanked: false, rerankCompleted: false });
+  Object.assign(q.evidence[0], { firstRerankRank: 1, firstSelected: true, supplementRank: null, rerankRank: null });
+  await page.submit(body);
+  const direct = allText(find(page.result, 'qa-rank-row'));
+  assert.match(direct, /首轮加权\s+#5\s+首轮重排\s+#1 · 已入选/);
+  assert.match(direct, /补查重排 未执行/);
+});
+
+test('首轮重排超时后展示加权降级及实际入选，不误报补证失败', async t => {
+  const page = harness(t);
+  const body = fixture();
+  body.subquestions[0].supplement = 'NOT_NEEDED';
+  const q = body.diagnostics.subquestions[0];
+  Object.assign(q, { firstStatus: 'ANSWERED', firstRerankCompleted: false, firstRerankFallback: true,
+    supplement: 'NOT_NEEDED', supplementRanked: false, rerankCompleted: false });
+  Object.assign(q.evidence[0], { firstRank: 2, firstSelected: true, firstRerankRank: null, supplementRank: null, rerankRank: null });
+  body.diagnostics.failures.push({ node: 'model.rerank', subquestionIndex: 1, round: 1, errorCode: 'QA_MODEL_TIMEOUT' });
+  await page.submit(body);
+  const diagnostics = find(page.result, 'qa-diagnostics');
+  assert.equal(diagnostics.open, true);
+  assert.match(allText(diagnostics), /首轮重排失败，已改用加权前三/);
+  assert.match(allText(diagnostics), /首轮加权\s+#2 · 已入选\s+首轮重排\s+已降级/);
+  assert.doesNotMatch(allText(diagnostics), /补证失败/);
 });

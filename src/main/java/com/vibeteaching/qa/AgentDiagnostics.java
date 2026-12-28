@@ -23,10 +23,12 @@ public final class AgentDiagnostics {
                             long durationMs, Long tokens) { }
     public record ModelTiming(String node, int calls, long durationMs) { }
     public record Failure(String node, Integer subquestionIndex, Integer round, String errorCode, String reason) { }
+    // 兼容原有诊断字段，rerankCompleted 和 rerankRank 仍只表示补查轮。
     public record QuestionResult(int index, String question, String firstStatus, String finalStatus, String supplement,
-                                 boolean supplementRanked, boolean rerankCompleted, List<EvidenceRank> evidence) { }
+                                 boolean supplementRanked, boolean rerankCompleted, List<EvidenceRank> evidence,
+                                 boolean firstRerankCompleted, boolean firstRerankFallback) { }
     public record EvidenceRank(long startMs, List<String> citationIds, Integer firstRank, boolean firstSelected,
-                               Integer supplementRank, Integer rerankRank) { }
+                               Integer supplementRank, Integer rerankRank, Integer firstRerankRank) { }
 
     static Summary summarize(String traceId, long elapsed, List<JsonNode> events, List<String> plannedQuestions) {
         var spans = new LinkedHashMap<Integer, JsonNode>();
@@ -49,6 +51,10 @@ public final class AgentDiagnostics {
                 case "finished", "failed", "httpError" -> terminal.put(span, row);
                 case "validationRejected", "transportTimeout" -> rejected.put(span, row.path("reason").asText());
                 case "fallback" -> fallbacks.add(row);
+                case "firstRerankFallback" -> {
+                    fallbacks.add(row);
+                    questions.computeIfAbsent(index, ignored -> new QuestionEvents()).record(row);
+                }
                 case "windows" -> windows = row.path("windowCount").asInt();
                 case "vectorCache" -> {
                     hits = row.path("hits").asInt();
@@ -125,7 +131,8 @@ public final class AgentDiagnostics {
             String code = fallback.path("errorCode").asText();
             if (failures.stream().noneMatch(f -> code.equals(f.errorCode()) && index.equals(f.subquestionIndex())
                     && round.equals(f.round()))) {
-                failures.add(new Failure("supplement", index, round, code, null));
+                String node = "firstRerankFallback".equals(fallback.path("event").asText()) ? "rerank" : "supplement";
+                failures.add(new Failure(node, index, round, code, null));
             }
         }
         return List.copyOf(failures);
@@ -148,7 +155,7 @@ public final class AgentDiagnostics {
     }
 
     private static final class QuestionEvents {
-        private JsonNode firstRanking, supplementRanking, reranked, firstReview, result;
+        private JsonNode firstRanking, firstReranked, firstFallback, firstReview, supplementRanking, supplementReranked, result;
 
         void record(JsonNode row) {
             switch (row.path("event").asText()) {
@@ -156,7 +163,11 @@ public final class AgentDiagnostics {
                     if (row.path("round").asInt() == 1) firstRanking = row;
                     else supplementRanking = row;
                 }
-                case "reranked" -> reranked = row;
+                case "reranked" -> {
+                    if (row.path("round").asInt() == 1) firstReranked = row;
+                    else supplementReranked = row;
+                }
+                case "firstRerankFallback" -> firstFallback = row;
                 case "reviewed" -> {
                     if (row.path("round").asInt() == 1) firstReview = row;
                 }
@@ -166,10 +177,14 @@ public final class AgentDiagnostics {
         }
 
         QuestionResult summarize(int index, String question) {
-            if (result == null) {
-                return new QuestionResult(index, question, firstReview == null ? null : firstReview.path("reviewStatus").asText(),
-                        null, null, supplementRanking != null, reranked != null, List.of());
-            }
+            return new QuestionResult(index, question, firstReview == null ? null : firstReview.path("reviewStatus").asText(),
+                    result == null ? null : result.path("status").asText(),
+                    result == null ? null : result.path("supplement").asText(),
+                    supplementRanking != null, supplementReranked != null, result == null ? List.of() : evidence(),
+                    firstReranked != null, firstFallback != null);
+        }
+
+        private List<EvidenceRank> evidence() {
             Map<Long, List<String>> citations = new LinkedHashMap<>();
             for (JsonNode citation : result.path("citationIds")) {
                 String id = citation.asText();
@@ -178,33 +193,37 @@ public final class AgentDiagnostics {
                 if (candidate != null) citations.computeIfAbsent(candidate.path("startMs").asLong(),
                         ignored -> new ArrayList<>()).add(id);
             }
-            List<EvidenceRank> evidence = citations.entrySet().stream().map(group -> {
+            return citations.entrySet().stream().map(group -> {
                 long startMs = group.getKey();
                 Integer firstRank = rank(firstRanking, startMs);
                 Integer nextRank = rank(supplementRanking, startMs);
-                Integer rerankRank = null;
-                if (reranked != null && nextRank != null) {
-                    int position = 1;
-                    for (JsonNode inputIndex : reranked.path("orderedInputIndices")) {
-                        if (inputIndex.asInt() == nextRank - 1) {
-                            rerankRank = position;
-                            break;
-                        }
-                        position++;
-                    }
-                }
-                boolean selected = false;
-                if (firstRanking != null) {
-                    for (JsonNode window : firstRanking.path("selectedStartMs")) {
-                        if (window.asLong() == startMs) selected = true;
-                    }
-                }
-                return new EvidenceRank(startMs, group.getValue(), firstRank, selected, nextRank, rerankRank);
+                return new EvidenceRank(startMs, group.getValue(), firstRank, firstSelected(startMs), nextRank,
+                        rerankRank(supplementReranked, nextRank), rerankRank(firstReranked, firstRank));
             }).toList();
-            return new QuestionResult(index, question, firstReview == null ? null : firstReview.path("reviewStatus").asText(),
-                    result.path("status").asText(), result.path("supplement").asText(),
-                    supplementRanking != null, reranked != null, evidence);
         }
+
+        private boolean firstSelected(long startMs) {
+            // 重排前送入模型的候选不能算作答证据。兼容旧版直接取加权前三的事件。
+            JsonNode selection = firstReranked != null ? firstReranked : firstFallback;
+            if (selection == null && firstRanking != null && !firstRanking.path("forRerank").asBoolean()) {
+                selection = firstRanking;
+            }
+            if (selection == null) return false;
+            for (JsonNode window : selection.path("selectedStartMs")) {
+                if (window.asLong() == startMs) return true;
+            }
+            return false;
+        }
+    }
+
+    private static Integer rerankRank(JsonNode reranked, Integer weightedRank) {
+        if (reranked == null || weightedRank == null) return null;
+        int position = 1;
+        for (JsonNode inputIndex : reranked.path("orderedInputIndices")) {
+            if (inputIndex.asInt() == weightedRank - 1) return position;
+            position++;
+        }
+        return null;
     }
 
     private static JsonNode findWindow(JsonNode ranking, String sourceId) {

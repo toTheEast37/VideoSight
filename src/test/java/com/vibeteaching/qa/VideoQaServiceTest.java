@@ -43,7 +43,7 @@ class VideoQaServiceTest {
             @Override public List<VectorRow> find(long assetId, List<String> keys) { return List.of(); }
             @Override public void save(long assetId, String key, String embeddingJson) { }
         }, model);
-        var observed = service.retrieve(service.prepare(1), QUESTION, true);
+        var observed = service.retrieve(service.prepare(1), QUESTION, VideoQaService.Retrieval.FIRST_ROUND);
         assertThat(model.embedded).containsExactly(List.of(clean), List.of(QUESTION));
         assertThat(model.reranked).containsExactly(clean);
         assertThat(observed).containsExactly(new VideoQaService.Source("OCR-0", Kind.OCR, 7500, 7500, raw));

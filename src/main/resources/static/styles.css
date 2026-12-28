@@ -135,6 +135,11 @@ h3 { margin: 0; font-size: 12px; font-weight: 600; }
 .qa-status-badge[data-tone="warning"], .qa-path-final[data-tone="warning"] { background: #fff2dc; color: #885b18; }
 .qa-subquestion-status { color: #6b786d; font-size: 13px; margin: 10px 0 0; line-height: 1.7; }
 .qa-subquestion-status[data-tone="warning"] { color: #885b18; white-space: pre-wrap; }
+.qa-general { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-top: 14px; font-size: 12px; color: #617269; }
+.qa-explain { padding: 9px 14px; font-size: 13px; }
+.qa-general[data-state="ready"] { display: block; background: #fffbf2; border: 1px solid #f0d9af; border-radius: 9px; padding: 14px; }
+.qa-general strong { color: #815314; font-size: 13px; line-height: 1.7; }
+.qa-general p { color: #243d35; margin: 7px 0 0; font-size: 15px; line-height: 1.9; white-space: pre-wrap; overflow-wrap: anywhere; }
 .qa-item { border-top: 1px solid #ecf0ed; margin-top: 14px; padding: 14px 0 0; }
 .qa-answer { margin: 0 0 14px; font-size: 15px; line-height: 1.9; white-space: pre-wrap; overflow-wrap: anywhere; }
 .qa-item blockquote { margin: 10px 0 0; padding: 12px 15px; border: 1px solid #e3e9e3; border-left: 3px solid #8eb79b; border-radius: 7px; background: #f7faf7; }

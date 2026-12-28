@@ -44,18 +44,23 @@ public class VideoQaController {
 
     @PostMapping("/api/videos/{assetId}/ask/agent")
     VideoAgentLoop.AgentAnswer askAgent(@PathVariable long assetId, @RequestBody Ask request) {
-        VideoAgentLoop loop = agent.getIfAvailable();
-        if (loop == null) {
-            throw new QaException(HttpStatus.SERVICE_UNAVAILABLE, "QA_DISABLED", "视频问答尚未启用");
-        }
-        return loop.ask(assetId, request.question());
+        return requireAgent().ask(assetId, request.question());
+    }
+
+    @PostMapping("/api/qa/general-explanation")
+    VideoAgentLoop.GeneralExplanation explain(@RequestBody Ask request) {
+        return requireAgent().explain(request.question());
     }
 
     @GetMapping("/api/videos/{assetId}/summary-progress")
     VideoAgentLoop.Progress progress(@PathVariable long assetId) {
+        return requireAgent().progress(assetId);
+    }
+
+    private VideoAgentLoop requireAgent() {
         VideoAgentLoop loop = agent.getIfAvailable();
         if (loop == null) throw new QaException(HttpStatus.SERVICE_UNAVAILABLE, "QA_DISABLED", "视频问答尚未启用");
-        return loop.progress(assetId);
+        return loop;
     }
 
     @ExceptionHandler(QaException.class)

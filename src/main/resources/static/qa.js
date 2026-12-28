@@ -23,12 +23,55 @@ function validTask(task) {
     && Array.isArray(item.citations) && item.citations.length > 0);
 }
 
+function generalExplanation(question, signal) {
+  const section = document.createElement('aside');
+  section.className = 'qa-general';
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'button button-secondary qa-explain';
+  button.textContent = '用通用知识解释';
+  const hint = document.createElement('span');
+  hint.textContent = '仅发送这条子问题，不使用视频内容。';
+  section.append(button, hint);
+  button.addEventListener('click', async () => {
+    if (button.disabled || signal.aborted) return;
+    button.disabled = true;
+    button.textContent = '正在生成解释…';
+    hint.textContent = '';
+    try {
+      const response = await fetch('/api/qa/general-explanation', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ question }), signal, credentials: 'same-origin'
+      });
+      const result = response.ok && await response.json();
+      if (signal.aborted) return;
+      if (result?.source !== 'GENERAL_KNOWLEDGE' || typeof result.message !== 'string' || !result.message.trim()) {
+        throw new Error('通用知识解释缺少来源或正文');
+      }
+      const label = document.createElement('strong');
+      label.textContent = '以下内容由 AI 根据通用知识生成，未依据视频内容。';
+      const text = document.createElement('p');
+      text.textContent = result.message;
+      section.dataset.state = 'ready';
+      section.replaceChildren(label, text);
+    } catch {
+      if (signal.aborted) return;
+      button.disabled = false;
+      button.textContent = '重新生成通用解释';
+      hint.textContent = '暂时无法生成解释，请稍后重试。';
+    }
+  });
+  return section;
+}
+
 export function createQaPanel(openPreview) {
   const ids = ['qa-panel', 'qa-asset', 'qa-close', 'qa-form', 'qa-question', 'qa-submit', 'qa-notice',
     'qa-progress', 'qa-progress-label', 'qa-progress-bar', 'qa-result'];
   const ui = Object.fromEntries(ids.map(id => [id, document.getElementById(id)]));
   let asset;
   let request;
+  // 视频问答结束后仍可按子问题请求通用解释，同一批结果共用取消信号。
+  let explanations = new AbortController();
 
   function notice(message, tone = '') {
     ui['qa-notice'].textContent = message;
@@ -84,13 +127,19 @@ export function createQaPanel(openPreview) {
     if (text && text !== label.textContent) label.textContent = text;
   }
 
+  function clearResults() {
+    explanations.abort();
+    explanations = new AbortController();
+    ui['qa-result'].replaceChildren();
+  }
+
   function clear() {
     request?.abort();
     request = undefined;
     ui['qa-question'].value = '';
     ui['qa-submit'].disabled = false;
     ui['qa-submit'].textContent = '发送提问';
-    ui['qa-result'].replaceChildren();
+    clearResults();
     notice('');
   }
 
@@ -118,13 +167,16 @@ export function createQaPanel(openPreview) {
         FAILED: '执行失败' }[subquestion.status];
       header.append(heading, badge);
       group.append(route, header);
+      const canExplain = subquestion.type === 'VIDEO_QA' && subquestion.supplement !== 'FAILED'
+        && ['PARTIAL', 'INSUFFICIENT_EVIDENCE'].includes(subquestion.status);
+      const gap = canExplain && typeof subquestion.missingEvidence === 'string' && subquestion.missingEvidence.trim();
       if (subquestion.message) {
         const message = document.createElement('p');
         message.className = subquestion.type === 'CHAT' ? 'qa-item qa-answer' : 'qa-subquestion-status';
         if (subquestion.status !== 'ANSWERED') message.dataset.tone = 'warning';
         message.textContent = subquestion.message;
         group.append(message);
-      } else if (subquestion.status !== 'ANSWERED' || subquestion.supplement === 'COMPLETED') {
+      } else if (!gap && (subquestion.status !== 'ANSWERED' || subquestion.supplement === 'COMPLETED')) {
         const state = document.createElement('p');
         state.className = 'qa-subquestion-status';
         if (subquestion.supplement === 'FAILED') {
@@ -138,6 +190,14 @@ export function createQaPanel(openPreview) {
         group.append(state);
       }
       for (const item of subquestion.items) group.append(renderItem(item, selected));
+      if (gap) {
+        const missing = document.createElement('p');
+        missing.className = 'qa-subquestion-status';
+        missing.dataset.tone = 'warning';
+        missing.textContent = `待核实内容\n${gap}`;
+        group.append(missing);
+      }
+      if (canExplain) group.append(generalExplanation(subquestion.question, explanations.signal));
       ui['qa-result'].append(group);
     }
     appendDiagnostics(result.diagnostics, traceId, result.subquestions);
@@ -196,7 +256,7 @@ export function createQaPanel(openPreview) {
     const timeout = setTimeout(() => pending.abort(), 60 * 60 * 1000);
     ui['qa-submit'].disabled = true;
     ui['qa-submit'].textContent = '正在处理…';
-    ui['qa-result'].replaceChildren();
+    clearResults();
     notice('正在处理你的提问…');
     trackProgress(selected.assetId, pending.signal);
     try {

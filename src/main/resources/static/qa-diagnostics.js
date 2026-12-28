@@ -19,6 +19,7 @@ const errorLabels = {
   QA_RERANK_NOT_CONFIGURED: '重排模型未配置', INVALID_QA_REQUEST: '请求格式不正确'
 };
 const validationLabels = {
+  INVALID_REVIEW_CHECKS: '审查要点与结论或上轮缺口不匹配',
   PART_QUOTE_NOT_IN_SOURCE: '分段要点的证据编号或引文无效',
   UNKNOWN_SOURCE_ID: '引用 ID 不在候选证据中', QUOTE_NOT_IN_SOURCE: '引文并非原文子串',
   INVALID_OBJECT: '输出对象格式错误', INVALID_STATUS: '回答状态无效',
@@ -89,14 +90,16 @@ export function renderQaDiagnostics(diagnostics, responseTraceId, subquestions =
   const supplements = questions.filter(q => q.supplement === 'COMPLETED' || q.supplement === 'FAILED');
   const recovered = questions.filter(q => q.supplement === 'COMPLETED'
       && q.firstStatus !== 'ANSWERED' && q.finalStatus === 'ANSWERED').length;
-  const failed = d.failures.length > 0 || questions.some(q => q.supplement === 'FAILED');
+  const firstFallback = questions.some(q => q.firstRerankFallback);
+  const failed = d.failures.length > 0 || firstFallback || questions.some(q => q.supplement === 'FAILED');
 
   const summary = element('summary', 'qa-diagnostic-summary');
   const title = element('span', 'qa-diagnostic-title', '本次问答诊断');
   const stats = element('span', 'qa-diagnostic-meta',
       duration(d.processingMs) + ' · ' + d.modelCallCount + ' 次模型调用 · ' + supplements.length + ' 项补证');
   const firstFailure = d.failures[0];
-  const alert = firstFailure ? nodeName(firstFailure.node) + ' · ' + (errorLabels[firstFailure.errorCode] || firstFailure.errorCode) : '补证失败';
+  const alert = firstFailure ? nodeName(firstFailure.node) + ' · ' + (errorLabels[firstFailure.errorCode] || firstFailure.errorCode)
+      : firstFallback ? '首轮重排失败' : '补证失败';
   summary.append(title, stats, element('span', failed ? 'qa-diagnostic-alert' : 'qa-diagnostic-chevron',
       failed ? alert : '展开详情'));
   section.open = failed;
@@ -179,17 +182,26 @@ export function renderQaDiagnostics(diagnostics, responseTraceId, subquestions =
         evidence.append(row);
         continue;
       }
+      if (q.firstRerankFallback) {
+        row.append(element('p', 'qa-failure-title', '首轮重排失败，已改用加权前三。'));
+      } else if (q.firstRerankCompleted && !q.evidence.length) {
+        row.append(element('p', 'qa-diagnostic-note', '首轮重排已完成。'));
+      }
       if (q.evidence.length) showRankingHelp = true;
       for (const source of q.evidence) {
         const line = element('div', 'qa-rank-row');
         const identity = element('div', 'qa-rank-source');
         identity.append(element('strong', '', formatSourceTime(source.startMs)),
             element('small', '', source.citationIds.join(' / ')));
-        const first = source.firstRank == null ? '未进前十' : '#' + source.firstRank + (source.firstSelected ? ' · 已入选' : ' · 未入选');
+        const selection = source.firstSelected ? ' · 已入选' : ' · 未入选';
+        const first = source.firstRank == null ? '未进前十' : '#' + source.firstRank + (q.firstRerankCompleted ? '' : selection);
+        const firstRerank = q.firstRerankFallback ? '已降级' : !q.firstRerankCompleted ? '未执行'
+          : source.firstRerankRank == null ? '未入重排候选' : '#' + source.firstRerankRank + selection;
         const next = !q.supplementRanked ? '未执行' : source.supplementRank == null ? '未进前十' : '#' + source.supplementRank;
         const rerank = q.supplement === 'NOT_NEEDED' ? '未执行' : !q.rerankCompleted ? '未完成'
           : source.rerankRank == null ? '未入重排候选' : '#' + source.rerankRank;
-        line.append(identity, metric('首轮加权', first), metric('补查加权', next), metric('重排', rerank));
+        line.append(identity, metric('首轮加权', first), metric('首轮重排', firstRerank),
+            metric('补查加权', next, '补查重排 ' + rerank));
         row.append(line);
       }
       if (!q.evidence.length) row.append(element('p', 'qa-diagnostic-note',
@@ -197,7 +209,7 @@ export function renderQaDiagnostics(diagnostics, responseTraceId, subquestions =
       evidence.append(row);
     }
     if (showRankingHelp) evidence.append(element('p', 'qa-diagnostic-note',
-        '视频问答保留加权前十名，首轮取前三名。请对照原文核实回答。'));
+        '每轮从加权前十中选取最多三个窗口。首轮入选表示该窗口已交给作答模型。'));
     body.append(evidence);
   }
   body.append(traceFooter(responseTraceId || d.traceId));
