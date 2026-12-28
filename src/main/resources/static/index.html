@@ -68,7 +68,7 @@
             <div><p class="section-index">02 / 资料库 · 最近 100 条</p><h2 id="library-title">已保存的视频 <span id="asset-count" class="count"></span></h2></div>
             <button class="text-button" id="refresh-assets" type="button">刷新列表 <span aria-hidden="true">↻</span></button>
           </div>
-          <p class="library-description">选择视频查看已保存的语音和画面文字，或基于解析结果提问。</p>
+          <p class="library-description">选择视频查看已保存的文字，或点击“提问”获取总结、查找细节。</p>
           <div class="library-notice" id="library-notice" role="status" aria-live="polite">正在读取视频列表…</div>
           <div class="asset-list" id="asset-list"></div>
 
@@ -114,19 +114,23 @@
       <section class="panel qa-panel" id="qa-panel" aria-labelledby="qa-title" hidden>
         <div class="section-heading">
           <div class="qa-title-group"><span class="qa-title-icon" aria-hidden="true">✧</span>
-            <div><h2 id="qa-title">视频问答</h2><p class="qa-asset" id="qa-asset"></p></div>
+            <div><h2 id="qa-title">视频问答与总结</h2><p class="qa-asset" id="qa-asset"></p></div>
           </div>
           <button class="text-button" id="qa-close" type="button">收起</button>
         </div>
         <form id="qa-form">
-          <label for="qa-question">向这个视频提问</label>
+          <label for="qa-question">你想了解什么？</label>
           <textarea id="qa-question" name="question" rows="2" maxlength="500" required
-            placeholder="例如：讲者提到了哪些关键步骤？"></textarea>
-          <div class="qa-form-actions"><span>依据已识别的语音与画面文字回答</span>
-            <button class="button button-primary" id="qa-submit" type="submit">查证并回答</button>
+            placeholder="总结这段视频，再告诉我讲者演示了哪些步骤。"></textarea>
+          <div class="qa-form-actions"><span>视频问答和总结使用已解析的文字。基础交流无需等待解析。</span>
+            <button class="button button-primary" id="qa-submit" type="submit">发送提问</button>
           </div>
         </form>
         <p class="notice" id="qa-notice" role="status" aria-live="polite"></p>
+        <div id="qa-progress" hidden>
+          <span id="qa-progress-label" role="status" aria-live="polite"></span>
+          <progress id="qa-progress-bar" aria-labelledby="qa-progress-label"></progress>
+        </div>
         <div id="qa-result" aria-live="polite"></div>
       </section>
     </main>

@@ -137,7 +137,7 @@ public final class AgentTrace implements AutoCloseable {
         switch (event) {
             case "started", "finished", "failed", "httpError", "modelRequest", "modelUsage",
                     "validationRejected", "transportTimeout", "windows", "vectorCache", "noEvidence",
-                    "weightedRanking", "reranked", "reviewed", "subquestionResult", "fallback" ->
+                    "weightedRanking", "reranked", "firstRerankFallback", "reviewed", "subquestionResult", "fallback" ->
                     trace.diagnostics.add(JSON.valueToTree(entry));
             default -> { }
         }

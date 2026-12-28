@@ -43,10 +43,28 @@ class VideoQaServiceTest {
             @Override public List<VectorRow> find(long assetId, List<String> keys) { return List.of(); }
             @Override public void save(long assetId, String key, String embeddingJson) { }
         }, model);
-        var observed = service.retrieve(service.prepare(1), QUESTION, true);
+        var observed = service.retrieve(service.prepare(1), QUESTION, VideoQaService.Retrieval.FIRST_ROUND);
         assertThat(model.embedded).containsExactly(List.of(clean), List.of(QUESTION));
         assertThat(model.reranked).containsExactly(clean);
         assertThat(observed).containsExactly(new VideoQaService.Source("OCR-0", Kind.OCR, 7500, 7500, raw));
+    }
+
+    @Test
+    void segmentsPreparedWindowsWithoutEmbeddingRepeatedTextAgainOrFillingMissingMinutes() {
+        TaskView task = new TaskView("test", 1, "profile", TaskStatus.PARTIAL, 135000L,
+                Instant.EPOCH, Instant.EPOCH, false, List.of(
+                new UnitView(Kind.OCR, 0, UnitStatus.SUCCEEDED, 1, 5000, 5000, " 重复内容 ", null, null),
+                new UnitView(Kind.ASR, 1, UnitStatus.FAILED, 1, 60000, 120000, null, null, null),
+                new UnitView(Kind.ASR, 2, UnitStatus.SUCCEEDED, 1, 120000, 135000, "重复内容", null, null)));
+        var model = new LocalModel();
+        var context = service(task, new VideoVectorMapper() {
+            @Override public List<VectorRow> find(long assetId, List<String> keys) { return List.of(); }
+            @Override public void save(long assetId, String key, String embeddingJson) { }
+        }, model).prepare(1);
+        assertThat(context.segment(100, text -> 7)).containsExactly(
+                new SemanticSegmenter.Part(0, 1, 0, 60000, 7),
+                new SemanticSegmenter.Part(1, 2, 120000, 135000, 7));
+        assertThat(model.embedded).containsExactly(List.of("重复内容"));
     }
 
     @Test
@@ -79,6 +97,27 @@ class VideoQaServiceTest {
         service(task(2, task.status(), task.units()), mapper(reopenedSource), otherModel).ask(2, QUESTION);
         assertThat(otherModel.embedded).containsExactly(List.of(OCR), List.of(QUESTION));
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM video_search_vector", Integer.class)).isEqualTo(2);
+    }
+
+    @Test
+    void keepsLongStatementsAndChecksTheEntireEnglishQuoteIncludingItsLastCharacter() {
+        var task = task(1, TaskStatus.SUCCEEDED, List.of());
+        String statement = "Explain the heap invariant. ".repeat(60).substring(0, 1500);
+        String quote = "The parent is larger than either child. ".repeat(21).substring(0, 799) + ".";
+        var source = new VideoQaService.Source("ASR-0", Kind.ASR, 0, 9000, "Before " + quote + " After");
+        JsonNode response = json.valueToTree(Map.of("status", "ANSWERED", "items", List.of(Map.of(
+                "text", statement, "citations", List.of(Map.of("id", source.id(), "quote", quote))))));
+
+        var result = VideoQaService.validateAnswer(task, List.of(source), response);
+        var item = result.items().get(0);
+        assertThat(item.text()).isEqualTo(statement);
+        assertThat(item.citations()).containsExactly(
+                new VideoQaService.Source("ASR-0", Kind.ASR, 0, 9000, quote));
+
+        var different = new VideoQaService.Source("ASR-0", Kind.ASR, 0, 9000, quote.substring(0, 799) + "?");
+        assertThatThrownBy(() -> VideoQaService.validateAnswer(task, List.of(different), response))
+                .isInstanceOfSatisfying(QaException.class, error ->
+                        assertThat(error.code()).isEqualTo("QA_INVALID_MODEL_RESPONSE"));
     }
 
     @Test

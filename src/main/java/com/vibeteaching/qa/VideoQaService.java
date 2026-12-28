@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.ToIntFunction;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -38,7 +39,9 @@ public class VideoQaService {
     public static final int MAX_QUESTION_LENGTH = 500;
     static final int MAX_ITEMS = 6;
     static final int MAX_CITATIONS = 3;
-    private static final long WINDOW_MS = 60_000;
+    static final int MAX_STATEMENT_CHARS = 1500;
+    static final int MAX_QUOTE_CHARS = 800;
+    private static final long WINDOW_MS = SemanticSegmenter.MINUTE;
     private static final int TOP_WINDOWS = 3;
     private static final int RERANK_CANDIDATES = 10;
     private static final int MAX_ASR_CHARS = 2400;
@@ -72,23 +75,35 @@ public class VideoQaService {
         String question = validateQuestion(assetId, input);
         SearchContext context = prepare(assetId);
         if (context.empty()) return result(context.task(), Status.INSUFFICIENT_EVIDENCE, List.of());
-        List<Source> sources = retrieve(context, question, false);
+        List<Source> sources = retrieve(context, question, Retrieval.SINGLE_TURN);
         return validateAnswer(context.task(), sources, model.answer(question, sources));
     }
 
     static String validateQuestion(long assetId, String input) {
+        if (assetId <= 0) throw new QaException(HttpStatus.BAD_REQUEST, "INVALID_QA_REQUEST", "请选择视频");
+        return validateQuestionText(input);
+    }
+
+    static String validateQuestionText(String input) {
         String question = input == null ? "" : input.strip();
-        if (assetId <= 0 || question.isBlank() || question.length() > MAX_QUESTION_LENGTH) {
-            throw new QaException(HttpStatus.BAD_REQUEST, "INVALID_QA_REQUEST", "请选择视频并输入 1 至 500 字符的问题");
+        if (question.isBlank() || question.length() > MAX_QUESTION_LENGTH) {
+            throw new QaException(HttpStatus.BAD_REQUEST, "INVALID_QA_REQUEST", "请输入 1 至 500 字符的问题");
         }
         return question;
     }
 
     SearchContext prepare(long assetId) {
+        return prepare(assetId, null);
+    }
+
+    SearchContext prepare(long assetId, String expectedTaskId) {
         if (!properties.ready()) {
             throw new QaException(HttpStatus.SERVICE_UNAVAILABLE, "QA_NOT_CONFIGURED", "视频问答尚未完成百炼配置");
         }
         TaskView task = parsing.byAsset(assetId);
+        if (expectedTaskId != null && !expectedTaskId.equals(task.taskId())) {
+            throw new QaException(HttpStatus.CONFLICT, "QA_TASK_CHANGED", "解析任务已更新，跳过旧任务的摘要");
+        }
         AgentTrace.event("parseTask", Map.of("parseTaskId", task.taskId(), "parseStatus", task.status()));
         if (task.status() == TaskStatus.QUEUED || task.status() == TaskStatus.RUNNING) {
             throw new QaException(HttpStatus.CONFLICT, "QA_PARSE_RUNNING", "视频还在解析，请等待识别结果保存后再提问");
@@ -103,7 +118,9 @@ public class VideoQaService {
         return new SearchContext(task, windows, vectors);
     }
 
-    List<Source> retrieve(SearchContext context, String question, boolean rerank) {
+    enum Retrieval { SINGLE_TURN, FIRST_ROUND, SUPPLEMENT }
+
+    List<Source> retrieve(SearchContext context, String question, Retrieval mode) {
         float[] queryVector = model.embed(List.of(question)).get(0);
         QueryTerms terms = queryTerms(question);
         List<ScoredWindow> ranking = context.windows().stream()
@@ -112,13 +129,24 @@ public class VideoQaService {
                 .sorted(Comparator.comparingDouble(ScoredWindow::score).reversed()
                         .thenComparingLong(item -> item.window().startMs()))
                 .limit(RERANK_CANDIDATES).toList();
+        boolean rerank = mode != Retrieval.SINGLE_TURN;
         List<Window> selected = ranking.stream().limit(rerank ? RERANK_CANDIDATES : TOP_WINDOWS)
                 .map(ScoredWindow::window).toList();
         AgentTrace.detail("weightedRanking", () -> Map.of("candidates", ranking.stream().map(ScoredWindow::fields).toList(),
                 "selectedStartMs", selected.stream().map(Window::startMs).toList(), "forRerank", rerank));
         if (!rerank) return selected.stream().flatMap(window -> window.sources().stream()).toList();
-        List<Integer> reordered = AgentTrace.step("rerank",
-                () -> model.rerank(question, selected.stream().map(Window::text).toList()));
+        List<Integer> reordered;
+        try {
+            reordered = AgentTrace.step("rerank",
+                    () -> model.rerank(question, selected.stream().map(Window::text).toList()));
+        } catch (QaException failure) {
+            if (mode != Retrieval.FIRST_ROUND) throw failure;
+            // 只对首轮重排本身降级，直接复用已算出的排名。补查失败由 Agent 保留首轮结论。
+            var fallback = selected.stream().limit(TOP_WINDOWS).toList();
+            AgentTrace.detail("firstRerankFallback", () -> Map.of("errorCode", failure.code(),
+                    "selectedStartMs", fallback.stream().map(Window::startMs).toList()));
+            return fallback.stream().flatMap(window -> window.sources().stream()).toList();
+        }
         List<Window> winners = reordered.stream().limit(TOP_WINDOWS).map(selected::get).toList();
         AgentTrace.detail("reranked", () -> Map.of("orderedInputIndices", reordered,
                 "selectedStartMs", winners.stream().map(Window::startMs).toList()));
@@ -278,7 +306,7 @@ public class VideoQaService {
         if (response == null || !response.isObject()) throw invalidEvidence("INVALID_OBJECT");
         Status status;
         try {
-            status = Status.valueOf(response.path("status").asText());
+            status = Status.fromModel(response.path("status").asText());
         } catch (IllegalArgumentException invalid) {
             throw invalidEvidence("INVALID_STATUS");
         }
@@ -289,7 +317,8 @@ public class VideoQaService {
         Map<String, Source> byId = candidates.stream().collect(Collectors.toMap(Source::id, source -> source));
         List<Item> validated = new ArrayList<>();
         for (JsonNode item : items) {
-            String statement = text(item.path("text"), 1000);
+            String itemPath = "items[" + validated.size() + "]";
+            String statement = text(item.path("text"), MAX_STATEMENT_CHARS, itemPath + ".text");
             JsonNode references = item.path("citations");
             if (!references.isArray() || references.isEmpty() || references.size() > MAX_CITATIONS) {
                 throw invalidEvidence("INVALID_CITATION_COUNT");
@@ -297,7 +326,8 @@ public class VideoQaService {
             List<Source> citations = new ArrayList<>();
             for (JsonNode reference : references) {
                 Source source = byId.get(reference.path("id").asText());
-                String quote = text(reference.path("quote"), 400);
+                String quote = text(reference.path("quote"), MAX_QUOTE_CHARS,
+                        itemPath + ".citations[" + citations.size() + "].quote");
                 if (source == null) throw invalidEvidence("UNKNOWN_SOURCE_ID");
                 if (!source.text().contains(quote)) throw invalidEvidence("QUOTE_NOT_IN_SOURCE");
                 citations.add(new Source(source.id(), source.kind(), source.startMs(), source.endMs(), quote));
@@ -312,23 +342,57 @@ public class VideoQaService {
         return QaException.invalidModelOutput();
     }
 
-    private static String text(JsonNode node, int limit) {
-        if (!node.isTextual() || node.textValue().isBlank() || node.textValue().length() > limit) {
-            throw invalidEvidence("INVALID_TEXT");
+    static String text(JsonNode node, int limit) {
+        return text(node, limit, null);
+    }
+
+    static String text(JsonNode node, int limit, String field) {
+        String value = node.textValue();
+        if (value == null || value.isBlank() || value.length() > limit) {
+            if (field == null) throw invalidEvidence("INVALID_TEXT");
+            // 字段路径只由程序生成，日志不包含模型正文或引文。
+            String issue;
+            if (node.isMissingNode()) issue = "MISSING";
+            else if (value == null) issue = "NOT_STRING";
+            else if (value.isBlank()) issue = "BLANK";
+            else issue = "TOO_LONG";
+            AgentTrace.event("validationRejected", Map.of("reason", "INVALID_TEXT", "field", field,
+                    "issue", issue, "actualLength", value == null ? -1 : value.length(), "limit", limit));
+            throw QaException.invalidModelOutput();
         }
-        return node.textValue().strip();
+        return value.strip();
     }
 
     private static Answer result(TaskView task, Status status, List<Item> items) {
         return new Answer(task.assetId(), task.taskId(), task.status() == TaskStatus.PARTIAL, status, items);
     }
 
-    enum Status { ANSWERED, PARTIAL, INSUFFICIENT_EVIDENCE }
+    enum Status {
+        ANSWERED, PARTIAL, INSUFFICIENT_EVIDENCE, FAILED;
+
+        // FAILED 仅用于服务端报告混合请求中某一项执行失败，不能由模型自行给出。
+        static final List<Status> MODEL_VALUES = List.of(ANSWERED, PARTIAL, INSUFFICIENT_EVIDENCE);
+
+        static Status fromModel(String value) {
+            Status status = valueOf(value);
+            if (!MODEL_VALUES.contains(status)) throw new IllegalArgumentException();
+            return status;
+        }
+    }
     public record Source(String id, Kind kind, long startMs, long endMs, String text) { }
     public record Item(String text, List<Source> citations) { }
     public record Answer(long assetId, String parseTaskId, boolean parsePartial, Status status, List<Item> items) { }
     record SearchContext(TaskView task, List<Window> windows, Map<String, float[]> vectors) {
         boolean empty() { return windows.isEmpty(); }
+
+        // 只消费已准备好的检索文本和向量，普通问答不触发分段。
+        List<SemanticSegmenter.Part> segment(int maxPartTokens, ToIntFunction<String> countTokens) {
+            if (empty()) return List.of();
+            if (task.durationMs() == null) throw new IllegalStateException("切分需要已保存的视频时长");
+            var inputs = windows.stream().map(window -> new SemanticSegmenter.Window(
+                    window.startMs(), vectors.get(window.key()), countTokens.applyAsInt(window.text()))).toList();
+            return new SemanticSegmenter(task.durationMs(), maxPartTokens).segment(inputs);
+        }
     }
     private record Window(long startMs, String key, String text, String asr, String ocr, List<Source> sources) { }
     private record ScoredWindow(Window window, double cosine, double asr, double ocr) {

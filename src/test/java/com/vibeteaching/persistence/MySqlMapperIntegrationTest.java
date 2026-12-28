@@ -10,6 +10,8 @@ import com.vibeteaching.parsing.ParseModels.TaskStatus;
 import com.vibeteaching.parsing.ParseModels.UnitStatus;
 import com.vibeteaching.parsing.ParseModels.WorkMessage;
 import com.vibeteaching.parsing.persistence.ParseRepository;
+import com.vibeteaching.qa.persistence.PartSummaryMapper;
+import com.vibeteaching.qa.persistence.VideoVectorMapper;
 import com.vibeteaching.upload.model.UploadSession;
 import com.vibeteaching.upload.model.UploadStatus;
 import com.vibeteaching.upload.model.VideoAsset;
@@ -39,7 +41,6 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.web.client.RestClient;
-import com.vibeteaching.qa.persistence.VideoVectorMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -69,7 +70,7 @@ class MySqlMapperIntegrationTest {
             var source = new DriverManagerDataSource(testUrl, config.getUsername(), config.getPassword());
             var jdbc = new JdbcTemplate(source);
             Flyway flyway = Flyway.configure().dataSource(source).locations("classpath:db/migration").load();
-            assertThat(flyway.migrate().migrationsExecuted).isEqualTo(4);
+            assertThat(flyway.migrate().migrationsExecuted).isEqualTo(5);
 
             UploadRepository uploads = RepositoryTestSupport.uploads(source);
             VideoAsset asset = uploadAndTestRollback(uploads, jdbc);
@@ -81,6 +82,11 @@ class MySqlMapperIntegrationTest {
             vectors.save(asset.assetId(), vectorKey, "[0.4,0.6]");
             ParseRepository parses = RepositoryTestSupport.parses(source);
             String taskId = parseAndTestRecovery(parses, asset.assetId());
+            vectorSession.getConfiguration().addMapper(PartSummaryMapper.class);
+            PartSummaryMapper parts = vectorSession.getMapper(PartSummaryMapper.class);
+            String summary = "{\"title\":\"持久化分段\"}";
+            parts.save(asset.assetId(), taskId, vectorKey, 0, 10_000, summary);
+            parts.save(asset.assetId(), taskId, vectorKey, 0, 10_000, summary);
             assertThat(jdbc.queryForObject("SELECT DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s.%f') "
                     + "FROM parse_task WHERE task_id = ?", String.class, taskId)).isEqualTo("2026-11-19 03:12:13.123000");
 
@@ -92,6 +98,9 @@ class MySqlMapperIntegrationTest {
             reopenedVectorSession.getConfiguration().addMapper(VideoVectorMapper.class);
             assertThat(reopenedVectorSession.getMapper(VideoVectorMapper.class).find(asset.assetId(), List.of(vectorKey)))
                     .containsExactly(new VideoVectorMapper.VectorRow(vectorKey, "[0.4,0.6]"));
+            reopenedVectorSession.getConfiguration().addMapper(PartSummaryMapper.class);
+            assertThat(reopenedVectorSession.getMapper(PartSummaryMapper.class)
+                    .find(asset.assetId(), taskId, vectorKey)).isEqualTo(summary);
             ParseRepository reread = RepositoryTestSupport.parses(reopened);
             assertThat(reread.findTask(taskId)).hasValueSatisfying(task -> {
                 assertThat(task.status()).isEqualTo(TaskStatus.SUCCEEDED);

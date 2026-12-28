@@ -15,6 +15,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -43,11 +44,23 @@ public class VideoQaController {
 
     @PostMapping("/api/videos/{assetId}/ask/agent")
     VideoAgentLoop.AgentAnswer askAgent(@PathVariable long assetId, @RequestBody Ask request) {
+        return requireAgent().ask(assetId, request.question());
+    }
+
+    @PostMapping("/api/qa/general-explanation")
+    VideoAgentLoop.GeneralExplanation explain(@RequestBody Ask request) {
+        return requireAgent().explain(request.question());
+    }
+
+    @GetMapping("/api/videos/{assetId}/summary-progress")
+    VideoAgentLoop.Progress progress(@PathVariable long assetId) {
+        return requireAgent().progress(assetId);
+    }
+
+    private VideoAgentLoop requireAgent() {
         VideoAgentLoop loop = agent.getIfAvailable();
-        if (loop == null) {
-            throw new QaException(HttpStatus.SERVICE_UNAVAILABLE, "QA_DISABLED", "视频问答尚未启用");
-        }
-        return loop.ask(assetId, request.question());
+        if (loop == null) throw new QaException(HttpStatus.SERVICE_UNAVAILABLE, "QA_DISABLED", "视频问答尚未启用");
+        return loop;
     }
 
     @ExceptionHandler(QaException.class)
